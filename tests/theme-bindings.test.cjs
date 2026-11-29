@@ -340,7 +340,9 @@ test('successful native background deletion emits a binding update, rejected del
     window.dispatchEvent = event => window.emit(event.type, event);
     window.addEventListener('theme-manager-background-deleted', event => received.push(event.detail.name));
     const context = vm.createContext({ window, performance, URL, CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } } });
-    vm.runInContext(source.slice(0, source.indexOf('// GENERATED FILE')), context);
+    const boundary = source.indexOf('/* BEGIN MODULE 01/29:');
+    assert.ok(boundary > 0);
+    vm.runInContext(source.slice(0, boundary), context);
     const options = { method: 'POST', body: JSON.stringify({ bg: 'deleted.png' }) };
     await window.fetch('/api/backgrounds/delete', options); assert.deepEqual(received, ['deleted.png']);
     response = { ok: false, status: 500 }; await window.fetch('/api/backgrounds/delete', options);
@@ -394,4 +396,232 @@ test('card switch confirmation includes the display name and respects confirm or
     accepted = true; assert.equal(h.context.confirmThemeSwitch('测试美化'), true);
     assert.ok(prompts.every(message => message.includes('测试美化')));
     assert.ok(source.includes('if (!confirmThemeSwitch(item.name || themeName)) return;\n            applyManualTheme(themeName'));
+});
+
+function customHarness(preferredVariant = '') {
+    const data = themeData();
+    data.dayNightPreference = { mode: 'custom' };
+    const h = harness({ trees: fixtures(), data });
+    vm.runInContext(moduleSource('09'), h.context);
+    const pairs = h.ns.themePairs;
+    assert.equal(pairs.createPair(data, { id: 'pair', name: 'Pair', dayTheme: 'A', nightTheme: 'B', preferredVariant }).ok, true);
+    Object.assign(h.context, {
+        pairsApi: pairs, customPairVariants: Object.create(null), pendingPairPreferences: Object.create(null), colorSchemeWatcher: null,
+        resolveConfiguredDayNightVariant: () => 'day',
+    });
+    const start = source.indexOf('    function getPreferredPairVariant(');
+    vm.runInContext(source.slice(start, source.indexOf('    function persistDayNightPreference', start)), h.context);
+    const main = wireMain(h);
+    return { h, pairs, main, apply: () => new Promise(resolve => h.context.applyManualTheme('A', (ok, reason) => resolve({ ok, reason }), { kind: 'pair', pairId: 'pair' })) };
+}
+
+test('custom mode is preserved and does not use the schedule fallback', () => {
+    const { h, pairs } = customHarness();
+    assert.equal(pairs.normalizeDayNightPreference({ mode: 'custom' }).mode, 'custom');
+    assert.equal(pairs.resolveDayNightVariant({ mode: 'custom' }, 'night', { getHours: () => 12, getMinutes: () => 0 }), 'night');
+    for (const mode of ['system', 'manual', 'schedule']) assert.equal(pairs.normalizeDayNightPreference({ mode }).mode, mode);
+    assert.equal(h.context.getPreferredPairVariant('pair'), 'day');
+});
+
+test('pair preference is independent, normalized and included in creation and export/import', () => {
+    const { h, pairs } = customHarness('night');
+    assert.equal(pairs.createPair(h.data, { id: 'other', name: 'Other', dayTheme: 'C', nightTheme: 'D', preferredVariant: 'invalid' }).ok, true);
+    assert.equal(pairs.getPair(h.data, 'other').preferredVariant, '');
+    assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, 'night');
+    const exported = pairs.exportPairs(h.data, ['A', 'B', 'C', 'D']);
+    const target = { themeMeta: {} }; pairs.importPairs(target, clone(exported), ['A', 'B', 'C', 'D']);
+    assert.equal(pairs.getPair(target, 'pair').preferredVariant, 'night');
+    pairs.getPairForWrite(target, 'other').preferredVariant = 'day';
+    assert.equal(pairs.getPair(target, 'pair').preferredVariant, 'night');
+    assert.equal(pairs.getPair(h.data, 'other').preferredVariant, '');
+});
+
+for (const close of ['cancel', 'backdrop', 'Escape', 'back']) {
+    test('asking for a version: ' + close + ' abandons all changes and removes listeners', async () => {
+        const { h, main, pairs, apply } = customHarness();
+        const before = clone(h.data); const pending = apply();
+        assert.equal(main.operations.length, 0); assert.equal(h.sheets.length, 1);
+        const sheet = h.sheets[0];
+        if (close === 'cancel') sheet.querySelector('[data-cancel]').onclick();
+        if (close === 'backdrop') sheet.guard('backdrop');
+        if (close === 'Escape') h.document.emit('keydown', { key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+        if (close === 'back') h.window.emit('popstate');
+        assert.equal((await pending).reason, 'cancelled');
+        assert.equal(main.operations.length, 0); assert.equal(h.updates(), 0);
+        assert.deepEqual(clone(h.data), before); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, '');
+        assert.equal(h.document.count('keydown'), 0); assert.equal(h.window.count('popstate'), 0);
+    });
+}
+
+test('combined picker changes background pools with the version and applies only on confirmation', async () => {
+    const { h, main, apply, pairs } = customHarness();
+    Object.assign(h.data.themeMeta.A, { backgroundNames: ['day-1', 'day-2'], defaultBackgroundName: 'day-2' });
+    Object.assign(h.data.themeMeta.B, { backgroundNames: ['night-1', 'night-2'], defaultBackgroundName: 'night-1' });
+    const before = clone(h.data), pending = apply(), sheet = h.sheets[0];
+    assert.match(sheet.querySelector('[data-backgrounds]').innerHTML, /day-2/);
+    const version = sheet.querySelector('[data-version]'); version.value = 'night'; version.onchange();
+    assert.doesNotMatch(sheet.querySelector('[data-backgrounds]').innerHTML, /day-/);
+    const radio = sheet.querySelectorAll('[data-background]')[1]; radio.checked = true; radio.onchange();
+    assert.equal(main.operations.length, 0); assert.equal(h.updates(), 0);
+    sheet.querySelector('[data-confirm]').onclick(); assert.equal((await pending).ok, true);
+    assert.deepEqual(main.operations, [['theme', 'B'], ['background', 'B', 'night-2']]);
+    assert.equal(script(h, 'b').enabled, true); assert.equal(script(h, 'a').enabled, true);
+    assert.deepEqual(clone(h.data), before); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, '');
+    assert.equal(h.context.getPreferredPairVariant('pair'), 'night');
+    const again = apply(); assert.equal(h.sheets.length, 2); h.sheets[1].querySelector('[data-cancel]').onclick(); await again;
+});
+
+test('unassigned version without multiple backgrounds still requires confirmation', async () => {
+    const { h, main, apply } = customHarness();
+    const pending = apply(); assert.equal(h.sheets.length, 1); assert.equal(main.operations.length, 0);
+    assert.equal(h.sheets[0].querySelector('[data-backgrounds]').innerHTML, '');
+    h.sheets[0].querySelector('[data-confirm]').onclick(); assert.equal((await pending).ok, true);
+    assert.equal(main.operations[0][1], 'A');
+});
+
+test('fixed version without multiple backgrounds applies directly without prompting', async () => {
+    const { h, main, apply } = customHarness('night');
+    assert.equal((await apply()).ok, true); assert.equal(h.sheets.length, 0);
+    assert.deepEqual(main.operations, [['theme', 'B'], ['background', 'B', '']]);
+});
+
+for (const close of ['cancel', 'backdrop', 'Escape', 'back']) {
+    test('fixed version with backgrounds: ' + close + ' uses the version default and continues', async () => {
+        const { h, main, apply } = customHarness('night');
+        Object.assign(h.data.themeMeta.B, { backgroundNames: ['one', 'two'], defaultBackgroundName: 'two' });
+        const pending = apply(), sheet = h.sheets[0]; assert.equal(main.operations.length, 0);
+        assert.doesNotMatch(sheet.html, /data-version/);
+        if (close === 'cancel') sheet.querySelector('[data-default]').onclick();
+        if (close === 'backdrop') sheet.guard('backdrop');
+        if (close === 'Escape') h.document.emit('keydown', { key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+        if (close === 'back') h.window.emit('popstate');
+        assert.equal((await pending).ok, true);
+        assert.deepEqual(main.operations, [['theme', 'B'], ['background', 'B', 'two']]);
+    });
+}
+
+test('automatic application supersedes a pending combined picker without persisting the selection', async () => {
+    const { h, main, apply } = customHarness(); const pending = apply();
+    await main.apply('none', false); h.sheets[0].querySelector('[data-confirm]').onclick();
+    assert.equal((await pending).reason, 'superseded');
+    assert.deepEqual(main.operations.map(op => op[1]), ['none', 'none']);
+    assert.equal(Object.keys(h.context.customPairVariants).length, 0);
+});
+
+test('failed custom application restores the previous runtime version choice', async () => {
+    const { h, apply } = customHarness();
+    const previous = { variant: 'night' }; h.context.customPairVariants.pair = previous;
+    h.context.themeRuntime.applyThemeAndWait = () => Promise.reject(Object.assign(new Error('expected rejection'), { code: 'test-rejection' }));
+    const pending = apply(); h.sheets[0].querySelector('[data-confirm]').onclick();
+    assert.equal((await pending).ok, false); assert.equal(h.context.customPairVariants.pair, previous);
+});
+
+test('runtime custom choice is visible while the native application is pending', async () => {
+    const { h, main, apply } = customHarness(); let release;
+    const original = h.context.themeRuntime.applyThemeAndWait;
+    h.context.themeRuntime.applyThemeAndWait = name => new Promise(resolve => { release = () => original(name).then(resolve); });
+    const pending = apply(), sheet = h.sheets[0], version = sheet.querySelector('[data-version]');
+    version.value = 'night'; version.onchange(); sheet.querySelector('[data-confirm]').onclick();
+    await Promise.resolve(); assert.equal(main.operations.length, 0);
+    assert.equal(h.context.getPreferredPairVariant('pair'), 'night');
+    release(); assert.equal((await pending).ok, true);
+});
+
+test('pair preference participates in editor draft snapshots and cancel leaves the baseline intact', () => {
+    const h = harness(); vm.runInContext(moduleSource('08'), h.context);
+    const original = { preferredVariant: '', variants: { day: {}, night: {} } };
+    const draft = clone(original), session = h.ns.editorDraft.createSession(original);
+    draft.preferredVariant = 'night'; assert.equal(session.isDirty(draft), true);
+    const ticket = session.beginSave(draft); draft.preferredVariant = 'day';
+    assert.equal(ticket.snapshot.preferredVariant, 'night'); session.failSave(ticket.token);
+    session.invalidate(); assert.deepEqual(clone(session.getBaseline()), original);
+    const editor = source.slice(source.indexOf('    function openEditSheet('), source.indexOf('    function openEditSheet(') + 65000);
+    assert.ok(editor.includes("preferredVariant: pair ? sheet.querySelector('#tm-pair-preferred-variant').value : ''"));
+    const variantHandler = editor.slice(editor.indexOf('        if (pair) {\n            sheet.querySelectorAll(\'.tm-day-night-toggle button\')'), editor.indexOf('        function handleFile(f)'));
+    assert.ok(variantHandler.includes('loadVariantDraft(variant)'));
+    assert.ok(!variantHandler.includes('applyManualTheme')); assert.ok(!variantHandler.includes('persistManualDayNightVariant'));
+});
+
+test('fixed version is hidden from reconciliation until persistence succeeds, and restored on failure', () => {
+    const { h, pairs } = customHarness('day');
+    let settle = h.context.beginPairPreferenceSave('pair');
+    pairs.getPairForWrite(h.data, 'pair').preferredVariant = 'night';
+    assert.equal(h.context.getPreferredPairVariant('pair'), 'day');
+    settle(false); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, 'day');
+    assert.equal(h.context.getPreferredPairVariant('pair'), 'day');
+    settle = h.context.beginPairPreferenceSave('pair');
+    pairs.getPairForWrite(h.data, 'pair').preferredVariant = 'night';
+    assert.equal(h.context.getPreferredPairVariant('pair'), 'day');
+    settle(true); assert.equal(h.context.getPreferredPairVariant('pair'), 'night');
+    settle(false); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, 'night');
+});
+
+test('real binding reconciliation preserves a pending and completed temporary version', async () => {
+    const { h, pairs, main, apply } = customHarness();
+    vm.runInContext(moduleSource('11'), h.context);
+    const bindings = h.ns.themeBindings; assert.ok(bindings);
+    h.data.bindings = { manualTarget: { kind: 'day-night', pairId: 'pair' } };
+    let automatic = 0, saves = 0, release;
+    const controller = bindings.createController({
+        load: () => h.data, save: () => { saves++; }, getContext: () => ({}),
+        getCurrentThemeName: () => h.context.getCurrentThemeName(),
+        makeTargetForTheme: () => ({ kind: 'day-night', pairId: 'pair' }),
+        resolveTargetTheme: target => pairs.getVariantTheme(h.data, target.pairId, h.context.getPreferredPairVariant(target.pairId)),
+        applyTheme: () => { automatic++; },
+    });
+    h.context.bindingController = controller;
+    const original = h.context.themeRuntime.applyThemeAndWait;
+    h.context.themeRuntime.applyThemeAndWait = name => new Promise(resolve => { release = () => original(name).then(resolve); });
+    const pending = apply(), sheet = h.sheets[0], version = sheet.querySelector('[data-version]');
+    version.value = 'night'; version.onchange(); sheet.querySelector('[data-confirm]').onclick();
+    await Promise.resolve(); let outcome;
+    controller.reconcile((ok, result) => { assert.equal(ok, true); outcome = result; });
+    assert.equal(outcome.pendingIntent, true); assert.equal(outcome.themeName, 'B'); assert.equal(automatic, 0);
+    release(); assert.equal((await pending).ok, true);
+    controller.reconcile(); assert.equal(automatic, 0); assert.equal(main.operations[0][1], 'B');
+    assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, ''); assert.equal(saves, 0);
+});
+
+for (const scope of ['character', 'chat']) test(`real ${scope} binding resolves its own group's saved preference during another group selection`, () => {
+    const { h, pairs } = customHarness('day'); vm.runInContext(moduleSource('11'), h.context);
+    pairs.createPair(h.data, { id: 'other', name: 'Other', dayTheme: 'C', nightTheme: 'D', preferredVariant: 'night' });
+    const bindings = h.ns.themeBindings, context = { characters: [{ avatar: 'character.png', name: 'Character' }], characterId: 0, chatId: 'chat', chatMetadata: { integrity: 'chat-key' } };
+    h.data.bindings = { manualTarget: { kind: 'day-night', pairId: 'pair' } };
+    assert.equal(bindings.setBinding(h.data, scope, context, { kind: 'day-night', pairId: 'other' }).ok, true);
+    const applied = [], controller = bindings.createController({
+        load: () => h.data, save: () => {}, getContext: () => context,
+        getCurrentThemeName: () => 'A',
+        makeTargetForTheme: () => ({ kind: 'day-night', pairId: 'pair' }),
+        resolveTargetTheme: target => pairs.getVariantTheme(h.data, target.pairId, h.context.getPreferredPairVariant(target.pairId)),
+        applyTheme: (name, callback) => { applied.push(name); callback(true); },
+    });
+    assert.equal(controller.getCurrentState().resolution.scope, scope);
+    controller.reconcile(); assert.equal(applied.pop(), 'D');
+    const settle = h.context.beginPairPreferenceSave('other');
+    pairs.getPairForWrite(h.data, 'other').preferredVariant = 'day';
+    controller.reconcile(); assert.equal(applied.pop(), 'D');
+    settle(false); controller.reconcile(); assert.equal(applied.pop(), 'D');
+    assert.equal(h.context.getPreferredPairVariant('pair'), 'day');
+});
+
+test('manual pair clicks cannot use a fixed version before its persistence succeeds', async () => {
+    const { h, pairs, main, apply } = customHarness('day');
+    let settle = h.context.beginPairPreferenceSave('pair');
+    pairs.getPairForWrite(h.data, 'pair').preferredVariant = 'night';
+    assert.equal((await apply()).ok, true); assert.equal(h.sheets.length, 0); assert.equal(main.operations[0][1], 'A');
+    settle(false); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, 'day');
+    settle = h.context.beginPairPreferenceSave('pair');
+    pairs.getPairForWrite(h.data, 'pair').preferredVariant = 'night'; settle(true);
+    main.operations.length = 0;
+    assert.equal((await apply()).ok, true); assert.equal(main.operations[0][1], 'B');
+});
+
+test('pending change from ask to fixed still asks, and cancel applies nothing', async () => {
+    const { h, pairs, main, apply } = customHarness();
+    const settle = h.context.beginPairPreferenceSave('pair');
+    pairs.getPairForWrite(h.data, 'pair').preferredVariant = 'night';
+    const pending = apply(); assert.equal(h.sheets.length, 1);
+    h.sheets[0].querySelector('[data-cancel]').onclick();
+    assert.equal((await pending).ok, false); assert.equal(main.operations.length, 0);
+    settle(false); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, '');
 });
