@@ -24003,6 +24003,14 @@
                 '<span class="tm-theme-bind-copy"><strong>角色 / 聊天绑定</strong><small>' + summary + '</small></span>' +
                 '<i class="fa-solid fa-chevron-right tm-theme-bind-chevron"></i>';
         }
+        function buildScriptBindingOverviewHtml() {
+            var binding = editAssets.scriptBinding;
+            var count = binding && binding.scripts ? binding.scripts.length : 0;
+            var summary = count ? '已绑定 ' + count + ' 个脚本 · 点击管理' : '尚未绑定脚本 · 点击选择';
+            return '<span class="tm-theme-bind-icon"><i class="fa-solid fa-code"></i></span>' +
+                '<span class="tm-theme-bind-copy"><strong>酒馆助手脚本</strong><small>' + summary + '</small></span>' +
+                '<i class="fa-solid fa-chevron-right tm-theme-bind-chevron"></i>';
+        }
         function buildAvatarBindingOverviewHtml(userSet, characterSet) {
             var userCount = userSet && userSet.candidates ? userSet.candidates.length : 0;
             var characterCount = characterSet && characterSet.candidates ? characterSet.candidates.length : 0;
@@ -24030,7 +24038,7 @@
         }
         var bindingFieldsHtml =
             '<div class="tm-field"><label>绑定背景</label><button type="button" class="tm-bg-bind-card" id="tm-bg-bind">' + buildBackgroundBindHtml(editBackgroundName) + '</button></div>' +
-            '<div class="tm-field"><label>酒馆助手脚本</label><button type="button" class="tm-btn tm-btn-outline" id="tm-script-bind">绑定脚本</button></div>' +
+            '<div class="tm-field"><label>酒馆助手脚本</label><button type="button" class="tm-theme-bind-card" id="tm-script-bind">' + buildScriptBindingOverviewHtml() + '</button></div>' +
             '<div class="tm-field"><label>角色 / 聊天绑定</label><button type="button" class="tm-theme-bind-card" id="tm-theme-bind-overview">' + buildBindingsOverviewHtml() + '</button></div>' +
             '<div class="tm-field"><label>头像绑定</label><button type="button" class="tm-theme-bind-card" id="tm-avatar-bind-overview"><span class="tm-theme-bind-icon"><i class="fa-solid fa-users"></i></span><span class="tm-theme-bind-copy"><strong>头像绑定</strong><small>正在读取头像绑定…</small></span><i class="fa-solid fa-chevron-right tm-theme-bind-chevron"></i></button></div>';
         var annotationFieldsHtml =
@@ -24068,8 +24076,7 @@
             window.ThemeMgrModules.themeAssets.normalize(editAssets);
             editBackgroundName = editAssets.backgroundName;
             sheet.querySelector('#tm-bg-bind').innerHTML = backgroundsApi.buildBackgroundBindHtml(editBackgroundName, { selectedHint: '已绑定 ' + editAssets.backgroundNames.length + ' 张 · 点击管理 / 设置默认' });
-            var count = editAssets.scriptBinding && editAssets.scriptBinding.scripts ? editAssets.scriptBinding.scripts.length : 0;
-            sheet.querySelector('#tm-script-bind').textContent = count ? '已绑定 ' + count + ' 个脚本 · 点击管理' : '绑定酒馆助手脚本';
+            sheet.querySelector('#tm-script-bind').innerHTML = buildScriptBindingOverviewHtml();
         }
         sheet.querySelector('#tm-bg-bind').addEventListener('click', function () {
             if (editorSession && editorSession.isSaving()) return;
