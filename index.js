@@ -5815,6 +5815,14 @@
         var LS_KEY = opts.LS_KEY || 'theme_mgr_v2';
         var SYNC_KEY = String(DATA_KEY) + ':sync-state';
         var LS_SYNC_KEY = LS_KEY + ':sync-state';
+        var LS_SNAPSHOT_KEY = LS_KEY + ':snapshot';
+        var RECOVERY_KEY = String(DATA_KEY) + ':recovery';
+        var LS_RECOVERY_KEY = LS_KEY + ':recovery';
+        var protection = { pendingWrites: 0, unsavedChanges: false, lastErrorCode: null, lastSavedAt: null,
+            backup: { status: 'unchecked', savedAt: null }, persistent: 'unchecked' };
+        var writeSequence = 0;
+        var backupCheckedAt = null;
+        var recoveryInProgress = false;
         var fetchFn = typeof opts.fetch === 'function' ? opts.fetch : global.fetch.bind(global);
         var setTimeoutFn = typeof opts.setTimeout === 'function' ? opts.setTimeout : global.setTimeout.bind(global);
         var clearTimeoutFn = typeof opts.clearTimeout === 'function' ? opts.clearTimeout : global.clearTimeout.bind(global);
@@ -6011,6 +6019,7 @@
                 lastAckRevision: finiteDiagnosticNumber(syncState.lastAckRevision),
                 pendingServerSync: syncState.pendingServerSync === true,
                 storageEstimate: { supported: false },
+                protection: getProtectionState(),
             };
             return Promise.resolve()
                 .then(function () { return estimateStorageFn(); })
@@ -6184,6 +6193,145 @@
             return null;
         }
 
+        function getProtectionState() { return cloneValue(protection); }
+
+        var persistentCheckId = 0;
+        function checkPersistentStorage(request) {
+            var checkId = ++persistentCheckId;
+            return Promise.resolve().then(function () {
+                var storage = global.navigator && global.navigator.storage;
+                if (!storage) return 'unsupported';
+                var checked = typeof storage.persisted === 'function' ? storage.persisted() : false;
+                return Promise.resolve(checked).then(function (granted) {
+                    if (granted) return 'granted';
+                    if (request) {
+                        if (typeof storage.persist !== 'function') return 'unsupported';
+                        return Promise.resolve(storage.persist()).then(function (accepted) { return accepted ? 'granted' : 'not-granted'; });
+                    }
+                    return typeof storage.persisted === 'function' ? 'not-persistent' : 'unsupported';
+                });
+            }).catch(function () { return 'error'; }).then(function (status) {
+                // An old initialization query must not overwrite a newer explicit request.
+                if (checkId === persistentCheckId) protection.persistent = status;
+                return status;
+            });
+        }
+
+        function validRecovery(snapshot) {
+            return isDataObject(snapshot) && snapshot.version === 1 && isDataObject(snapshot.data)
+                && isDataObject(snapshot.data.themeMeta) && Array.isArray(snapshot.data.categories)
+                && !validatePersistedSyncState(snapshot.sync)
+                && typeof snapshot.savedAt === 'number' && isFinite(snapshot.savedAt) && snapshot.savedAt >= 0;
+        }
+
+        function snapshotForRecovery(data, sync) {
+            var snapshot = { version: 1, savedAt: nowFn(), data: data, sync: sync };
+            return validRecovery(snapshot) ? snapshot : null;
+        }
+
+        function readAtomicLocal() {
+            try {
+                if (typeof localStorage === 'undefined') return null;
+                var raw = localStorage.getItem(LS_SNAPSHOT_KEY);
+                if (raw === null) return null;
+                var snapshot = JSON.parse(raw);
+                if (!validRecovery(snapshot)) throw new Error('Invalid local snapshot');
+                return { status: 'present', data: snapshot.data, sync: snapshot.sync };
+            } catch (error) {
+                return { status: 'error', data: null, error: makeStorageError('LOCAL_MAIN_INVALID', error, { stage: 'atomic-read' }) };
+            }
+        }
+
+        // Keep one previous durable snapshot, at most once per five minutes.
+        // A failed optional backup must never prevent saving the primary data.
+        function preserveRecovery(db) {
+            if (!tauriTavernLocalOnly || recoveryInProgress || (backupCheckedAt !== null && nowFn() - backupCheckedAt < 300000)) return Promise.resolve();
+            return new Promise(function (resolve, reject) {
+                var tx = db.transaction(STORE_NAME, 'readwrite');
+                var store = tx.objectStore(STORE_NAME);
+                var main = store.get(DATA_KEY), sync = store.get(SYNC_KEY), backup = store.get(RECOVERY_KEY);
+                var backupState = null;
+                backup.onsuccess = function () {
+                    try {
+                        var previous = snapshotForRecovery(main.result, sync.result);
+                        if (validRecovery(backup.result) && (!storageReady || nowFn() - backup.result.savedAt < 300000)) {
+                            backupState = { status: 'available', savedAt: backup.result.savedAt };
+                        } else if (previous) {
+                            store.put(previous, RECOVERY_KEY);
+                            backupState = { status: 'available', savedAt: previous.savedAt };
+                        } else {
+                            backupState = validRecovery(backup.result)
+                                ? { status: 'available', savedAt: backup.result.savedAt } : { status: 'absent', savedAt: null };
+                        }
+                    } catch (error) {
+                        try { tx.abort(); } catch (_abortError) {}
+                        reject(error);
+                    }
+                };
+                tx.oncomplete = function () {
+                    if (backupState) protection.backup = backupState;
+                    if (protection.backup.status === 'available') backupCheckedAt = protection.backup.savedAt;
+                    resolve();
+                };
+                tx.onerror = tx.onabort = function () { reject(tx.error || new Error('Recovery snapshot write failed')); };
+            }).catch(function (error) {
+                protection.backup = { status: 'error', savedAt: null, errorName: errorName(error) || 'Error' };
+                // Throttle failures too, avoiding repeated large writes on a full device.
+                backupCheckedAt = nowFn();
+                console.warn('[美化管理] 自动恢复点未更新，主数据仍将单独保存:', error);
+            });
+        }
+
+        function readRecovery() {
+            if (!tauriTavernLocalOnly || localStore) return Promise.reject(new Error('此存储后端不支持本地恢复点'));
+            return new Promise(function (resolve, reject) {
+                function finish(snapshot) {
+                    if (!validRecovery(snapshot)) { reject(new Error('没有可用的本地恢复点')); return; }
+                    resolve(cloneValue(snapshot));
+                }
+                openDB(function (db, error) {
+                    if (!db) {
+                        if (typeof indexedDB !== 'undefined') { reject(error); return; }
+                        try { finish(JSON.parse(localStorage.getItem(LS_RECOVERY_KEY))); } catch (readError) { reject(readError); }
+                        return;
+                    }
+                    try {
+                        var tx = db.transaction(STORE_NAME, 'readonly');
+                        var request = tx.objectStore(STORE_NAME).get(RECOVERY_KEY);
+                        tx.oncomplete = function () { finish(request.result); };
+                        tx.onerror = tx.onabort = function () { reject(tx.error || new Error('恢复点读取失败')); };
+                    } catch (readError) { reject(readError); }
+                });
+            });
+        }
+
+        // Only an explicit recovery action may replace a damaged primary record.
+        function restoreRecovery(expectedSavedAt) {
+            if (recoveryInProgress) return Promise.reject(new Error('恢复正在进行中'));
+            recoveryInProgress = true;
+            var write = localWriteTail.catch(function () {}).then(readRecovery).then(function (snapshot) {
+                if (expectedSavedAt !== undefined && expectedSavedAt !== snapshot.savedAt) throw new Error('恢复点已更新，请重新查看后再恢复');
+                var restoredSync = normalizeSyncState(snapshot.sync);
+                restoredSync.localRevision = Math.max(restoredSync.localRevision, syncState.localRevision) + 1;
+                restoredSync.localUpdatedAt = nowFn();
+                restoredSync.pendingServerSync = false;
+                return persistLocalState(snapshot.data, restoredSync, true).then(function () {
+                    dataCache = ensureDefaults(snapshot.data);
+                    syncState = restoredSync;
+                    localWritesAuthorized = true;
+                    lastLocalAuthorityError = null;
+                    protection.unsavedChanges = false;
+                    protection.lastErrorCode = null;
+                    protection.lastSavedAt = nowFn();
+                    return true;
+                });
+            });
+            write = write.then(function (value) { recoveryInProgress = false; return value; }, function (error) { recoveryInProgress = false; throw error; });
+            localWriteTail = write;
+            lastLocalWrite = write;
+            return write;
+        }
+
         function readLegacyState() {
             try {
                 if (typeof localStorage === 'undefined') return { status: 'absent', data: null };
@@ -6247,8 +6395,9 @@
         function readLocalState() {
             function fromCurrentResult(result) {
                 result = result || {};
-                var legacy = readLegacyState();
-                var legacySync = readLegacySyncState();
+                var atomic = readAtomicLocal();
+                var legacy = atomic || readLegacyState();
+                var legacySync = atomic ? { status: atomic.status, data: atomic.sync, error: atomic.error } : readLegacySyncState();
                 function finish(local, rawData, rawSync, hasSyncState) {
                     local.persistedSync = rawSync;
                     local.diagnostics = {
@@ -6396,7 +6545,11 @@
             return new Promise(function (resolve) {
                 openDB(function (db, openError) {
                     if (!db) {
-                        resolve(fromCurrentResult({ status: 'error', error: openError || new Error('IndexedDB open failed') }));
+                        // Only an absent API selects localStorage as the primary backend.
+                        // An existing but failing IndexedDB may still hold newer data.
+                        resolve(fromCurrentResult(typeof indexedDB === 'undefined'
+                            ? { status: 'absent' }
+                            : { status: 'error', error: openError || new Error('IndexedDB open failed') }));
                         return;
                     }
                     var tx;
@@ -6666,8 +6819,8 @@
             return localRevalidationPromise;
         }
 
-        function persistLocalState(data, state) {
-            if (!localWritesAuthorized) {
+        function persistLocalState(data, state, explicitRecovery) {
+            if (!localWritesAuthorized && !explicitRecovery) {
                 var authorityCode = lastLocalAuthorityError && lastLocalAuthorityError.code && STORAGE_ERROR_CODES[lastLocalAuthorityError.code]
                     ? lastLocalAuthorityError.code
                     : 'LOCAL_STATE_NOT_AUTHORITATIVE';
@@ -6710,97 +6863,86 @@
             return new Promise(function (resolve, reject) {
                 openDB(function (db, openError) {
                     if (!db) {
-                        var serializedData;
-                        var serializedSync;
+                        var serialized;
                         try {
-                            serializedData = JSON.stringify(dataSnapshot);
+                            serialized = JSON.stringify({ version: 1, savedAt: nowFn(), data: dataSnapshot, sync: syncSnapshot });
                         } catch (serializeError) {
-                            reject(normalizeStorageError(serializeError, 'LOCALSTORAGE_SERIALIZE_FAILED', {
-                                stage: 'serialize',
-                                backend: 'localStorage',
-                                field: 'main',
-                                authorityCode: openError && openError.code ? openError.code : '',
-                            }));
+                            reject(normalizeStorageError(serializeError, 'LOCALSTORAGE_SERIALIZE_FAILED', { stage: 'serialize', backend: 'localStorage' }));
                             return;
                         }
                         try {
-                            localStorage.setItem(LS_KEY, serializedData);
-                        } catch (writeError) {
-                            reject(normalizeStorageError(writeError, 'LOCALSTORAGE_WRITE_FAILED', {
-                                stage: 'write',
-                                backend: 'localStorage',
-                                field: 'main',
-                                authorityCode: openError && openError.code ? openError.code : '',
-                            }));
-                            return;
-                        }
-                        try {
-                            serializedSync = JSON.stringify(syncSnapshot);
-                        } catch (serializeError) {
-                            reject(normalizeStorageError(serializeError, 'LOCALSTORAGE_SERIALIZE_FAILED', {
-                                stage: 'serialize',
-                                backend: 'localStorage',
-                                field: 'sync-state',
-                                authorityCode: openError && openError.code ? openError.code : '',
-                            }));
-                            return;
-                        }
-                        try {
-                            localStorage.setItem(LS_SYNC_KEY, serializedSync);
+                            if (!explicitRecovery && (backupCheckedAt === null || nowFn() - backupCheckedAt >= 300000)) {
+                                try {
+                                    var old = readAtomicLocal();
+                                    var previous = old ? (old.status === 'present' ? snapshotForRecovery(old.data, old.sync) : null)
+                                        : snapshotForRecovery(readLegacyState().data, readLegacySyncState().data);
+                                    var existing = null;
+                                    var existingRaw = localStorage.getItem(LS_RECOVERY_KEY);
+                                    try { existing = JSON.parse(existingRaw); } catch (_parseError) {}
+                                    if (validRecovery(existing) && (!storageReady || nowFn() - existing.savedAt < 300000)) {
+                                        protection.backup = { status: 'available', savedAt: existing.savedAt };
+                                    } else if (previous) {
+                                        localStorage.setItem(LS_RECOVERY_KEY, JSON.stringify(previous));
+                                        protection.backup = { status: 'available', savedAt: previous.savedAt };
+                                    }
+                                } catch (backupError) { protection.backup = { status: 'error', savedAt: null }; }
+                                if (protection.backup.status === 'available') backupCheckedAt = protection.backup.savedAt;
+                                else if (protection.backup.status === 'error') backupCheckedAt = nowFn();
+                            }
+                            // One setItem is the commit: data and sync cannot be half-written.
+                            localStorage.setItem(LS_SNAPSHOT_KEY, serialized);
                             resolve(true);
                         } catch (writeError) {
-                            reject(normalizeStorageError(writeError, 'LOCALSTORAGE_WRITE_FAILED', {
-                                stage: 'write',
-                                backend: 'localStorage',
-                                field: 'sync-state',
-                                authorityCode: openError && openError.code ? openError.code : '',
-                            }));
+                            reject(normalizeStorageError(writeError, 'LOCALSTORAGE_WRITE_FAILED', { stage: 'write', backend: 'localStorage' }));
                         }
                         return;
                     }
-                    var tx;
-                    var store;
-                    var dataWrite;
-                    var syncWrite;
-                    try {
-                        tx = db.transaction(STORE_NAME, 'readwrite');
-                        store = tx.objectStore(STORE_NAME);
-                    } catch (transactionError) {
-                        reject(normalizeStorageError(transactionError, 'IDB_TRANSACTION_FAILED', {
-                            stage: 'write-transaction',
-                            operation: 'write',
-                        }));
-                        return;
-                    }
-                    try {
-                        dataWrite = store.put(dataSnapshot, DATA_KEY);
-                        syncWrite = store.put(syncSnapshot, SYNC_KEY);
-                    } catch (putError) {
-                        reject(normalizeStorageError(putError, 'IDB_WRITE_FAILED', {
-                            stage: 'write-request',
-                            operation: 'write',
-                        }));
-                        return;
-                    }
-                    var requestError = null;
-                    if (dataWrite) dataWrite.onerror = function () { requestError = dataWrite.error || new Error('IndexedDB data write failed'); };
-                    if (syncWrite) syncWrite.onerror = function () { requestError = syncWrite.error || new Error('IndexedDB sync write failed'); };
-                    tx.oncomplete = function () {
-                        completeLegacyMigration();
-                        resolve(true);
-                    };
-                    tx.onerror = function () {
-                        reject(normalizeStorageError(requestError || tx.error || new Error('IndexedDB write failed'), requestError ? 'IDB_WRITE_FAILED' : 'IDB_TRANSACTION_FAILED', {
-                            stage: requestError ? 'write-request' : 'write-transaction',
-                            operation: 'write',
-                        }));
-                    };
-                    tx.onabort = function () {
-                        reject(normalizeStorageError(requestError || tx.error || new Error('IndexedDB write aborted'), 'IDB_ABORTED', {
-                            stage: 'write-transaction',
-                            operation: 'write',
-                        }));
-                    };
+                    preserveRecovery(db).then(function () {
+                        var tx;
+                        var store;
+                        var dataWrite;
+                        var syncWrite;
+                        try {
+                            tx = db.transaction(STORE_NAME, 'readwrite');
+                            store = tx.objectStore(STORE_NAME);
+                        } catch (transactionError) {
+                            reject(normalizeStorageError(transactionError, 'IDB_TRANSACTION_FAILED', {
+                                stage: 'write-transaction',
+                                operation: 'write',
+                            }));
+                            return;
+                        }
+                        try {
+                            dataWrite = store.put(dataSnapshot, DATA_KEY);
+                            syncWrite = store.put(syncSnapshot, SYNC_KEY);
+                        } catch (putError) {
+                            try { tx.abort(); } catch (_abortError) {}
+                            reject(normalizeStorageError(putError, 'IDB_WRITE_FAILED', {
+                                stage: 'write-request',
+                                operation: 'write',
+                            }));
+                            return;
+                        }
+                        var requestError = null;
+                        if (dataWrite) dataWrite.onerror = function () { requestError = dataWrite.error || new Error('IndexedDB data write failed'); };
+                        if (syncWrite) syncWrite.onerror = function () { requestError = syncWrite.error || new Error('IndexedDB sync write failed'); };
+                        tx.oncomplete = function () {
+                            completeLegacyMigration();
+                            resolve(true);
+                        };
+                        tx.onerror = function () {
+                            reject(normalizeStorageError(requestError || tx.error || new Error('IndexedDB write failed'), requestError ? 'IDB_WRITE_FAILED' : 'IDB_TRANSACTION_FAILED', {
+                                stage: requestError ? 'write-request' : 'write-transaction',
+                                operation: 'write',
+                            }));
+                        };
+                        tx.onabort = function () {
+                            reject(normalizeStorageError(requestError || tx.error || new Error('IndexedDB write aborted'), 'IDB_ABORTED', {
+                                stage: 'write-transaction',
+                                operation: 'write',
+                            }));
+                        };
+                    }).catch(reject);
                 });
             });
         }
@@ -6808,9 +6950,19 @@
         function queueLocalPersist() {
             var dataSnapshot = cloneValue(dataCache);
             var syncSnapshot = cloneValue(syncState);
+            var sequence = ++writeSequence;
+            protection.pendingWrites += 1;
+            protection.unsavedChanges = true;
             var write = localWriteTail.catch(function () { return false; }).then(function () {
                 return persistLocalState(dataSnapshot, syncSnapshot);
+            }).then(function (result) {
+                protection.pendingWrites -= 1;
+                protection.lastSavedAt = nowFn();
+                if (sequence === writeSequence) { protection.unsavedChanges = false; protection.lastErrorCode = null; }
+                return result;
             }).catch(function (error) {
+                protection.pendingWrites -= 1;
+                if (sequence === writeSequence) protection.lastErrorCode = normalizeStorageError(error, 'UNKNOWN_LOCAL_PERSIST_FAILURE').code;
                 throw normalizeStorageError(error, 'UNKNOWN_LOCAL_PERSIST_FAILURE', { stage: 'persist' });
             });
             localWriteTail = write;
@@ -6829,6 +6981,7 @@
         }
 
         function saveToDB(d, cb) {
+            if (recoveryInProgress) return Promise.reject(new Error('恢复正在进行中，请稍后保存'));
             if (localWritesAuthorized) return saveToDBAuthorized(d, cb);
             var write = revalidateLocalWriteAuthority().then(function () {
                 return saveToDBAuthorized(d);
@@ -6870,6 +7023,7 @@
         }
 
         function save(d) {
+            if (recoveryInProgress) return Promise.reject(new Error('恢复正在进行中，请稍后保存'));
             if (localWritesAuthorized) return saveAuthorized(d);
             return revalidateLocalWriteAuthority().then(function () {
                 return saveAuthorized(d);
@@ -7259,6 +7413,7 @@
             if (storageReady) { drainInitCallbacks(); return readyPromise; }
             if (storageInitStarted) return readyPromise;
             storageInitStarted = true;
+            checkPersistentStorage(false);
 
             readLocalState().then(function (local) {
                 recordLocalRead(local);
@@ -7394,6 +7549,10 @@
                 return normalizeStorageError(error, 'UNKNOWN_LOCAL_PERSIST_FAILURE', { stage: 'ui' });
             },
             collectDiagnostics: collectDiagnostics,
+            getProtectionState: getProtectionState,
+            requestPersistentStorage: function () { return checkPersistentStorage(true); },
+            readRecovery: readRecovery,
+            restoreRecovery: restoreRecovery,
         };
     };
 })(window);
@@ -17591,7 +17750,12 @@
     function save(d) {
         if (avatarRecoveryGateLocked) return Promise.reject(Object.assign(new Error('头像恢复事务进行中，当前禁止保存设置'), { code: 'AVATAR_RECOVERY_LOCKED' }));
         invalidateLibraryView();
-        return storageApi.save(d);
+        var write = storageApi.save(d);
+        Promise.resolve(write).catch(function (error) {
+            console.warn('[美化管理] 设置尚未写入磁盘:', error);
+            toast('保存失败，当前改动尚未写入磁盘；请重试，或先导出标注备份', true);
+        });
+        return write;
     }
     function initStorage(cb) { storageApi.initStorage(cb); }
     function whenStorageReady() {
@@ -18899,15 +19063,32 @@
             });
     }
 
+    function saveThen(data, onSaved) {
+        function failed(error) {
+            console.warn('[美化管理] 操作尚未持久化:', error);
+            return false;
+        }
+        var write;
+        try { write = save(data); }
+        catch (error) { return Promise.resolve(failed(error)); }
+        return Promise.resolve(write).then(onSaved, failed).catch(function (error) {
+            console.warn('[美化管理] 数据已保存，但界面更新失败:', error);
+            toast('数据已保存，但界面更新失败，请刷新页面', true);
+            return false;
+        });
+    }
+
     function downloadJsonBlob(filename, data) {
         try {
             var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
             var url = URL.createObjectURL(blob);
             var a = document.createElement('a'); a.href = url; a.download = filename;
             document.body.appendChild(a); a.click();
-            setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
+            setTimeout(function () { if (a.parentNode) a.parentNode.removeChild(a); URL.revokeObjectURL(url); }, 1000);
+            return true;
         } catch (e) {
             toast('导出失败：' + e.message, true);
+            return false;
         }
     }
 
@@ -18928,27 +19109,36 @@
     }
 
     function downloadJsonFile(filename, data, cb) {
-        var exportData = cloneJson(data);
+        var exportData;
+        try { exportData = cloneJson(data); }
+        catch (error) { toast('导出失败：' + error.message, true); return; }
         var urls = collectServerImageUrls(exportData);
-        if (urls.length === 0) {
-            downloadJsonBlob(filename, exportData);
-            if (cb) cb(0);
-            return;
-        }
-        toast('正在打包图片…');
-        batchResolveImages(urls, function (imageMap) {
+        function finish(imageMap) {
             var assets = Object.create(null);
             Object.keys(imageMap || {}).forEach(function (url) {
-                var dataUrl = imageMap[url];
-                if (isDataImage(dataUrl)) {
-                    var name = url.replace(SERVER_IMAGE_PREFIX, '');
-                    if (name) assets[name] = dataUrl;
-                }
+                var name = url.replace(SERVER_IMAGE_PREFIX, '');
+                if (name && isDataImage(imageMap[url])) assets[name] = imageMap[url];
             });
-            if (Object.keys(assets).length > 0) exportData._assets = assets;
-            downloadJsonBlob(filename, exportData);
+            if (Object.keys(assets).length) exportData._assets = assets;
+            var unresolved = Object.create(null);
+            collectImageFields(exportData).forEach(function (ref) {
+                if (!ref.value || isDataImage(ref.value)) return;
+                if (isServerImage(ref.value) && assets[ref.value.replace(SERVER_IMAGE_PREFIX, '')]) return;
+                unresolved[ref.value] = true;
+            });
+            var missing = Object.keys(unresolved).length;
+            if (missing) {
+                exportData._exportWarning = { unresolvedImageCount: missing };
+                if (!confirm('有 ' + missing + ' 张图片无法内嵌，仍依赖原地址。是否继续导出？\n请确认下载文件后再清理应用数据。')) return;
+            }
+            if (!downloadJsonBlob(filename, exportData)) return;
             if (cb) cb(Object.keys(assets).length);
-        });
+            if (missing) toast('下载已发起，但有 ' + missing + ' 张图片未打包，请保留原图片来源', true);
+        }
+        if (!urls.length) { finish({}); return; }
+        toast('正在打包图片…');
+        try { batchResolveImages(urls, finish); }
+        catch (error) { toast('图片打包失败：' + error.message, true); }
     }
 
     function readJsonFile(file) {
@@ -21817,8 +22007,7 @@
                 dd.followThemeAppearance = false;
                 dd.followDayNightAppearance = false;
                 darkMode = ov.dataset.tmAppearanceMode !== 'dark';
-                save(dd);
-                toast('已切换为固定' + (darkMode ? '深色' : '浅色') + '，可在设置中恢复跟随');
+                saveThen(dd, function () { toast('已切换为固定' + (darkMode ? '深色' : '浅色') + '，可在设置中恢复跟随'); });
             } else {
                 darkMode = !darkMode;
             }
@@ -23047,7 +23236,7 @@
                         m.starred = !m.starred;
                     }
                 });
-                save(dd); toast('⭐ 已切换收藏'); batchSelected.clear(); renderGrid();
+                saveThen(dd, function () { toast('⭐ 已切换收藏'); batchSelected.clear(); renderGrid(); });
             });
 
             var btagBtn = batchRoot.querySelector('#tm-batch-tag');
@@ -23068,10 +23257,11 @@
                             if (!Array.isArray(meta.tags)) meta.tags = [];
                             tags.forEach(function (tag) { if (meta.tags.indexOf(tag) === -1) meta.tags.push(tag); });
                         });
-                        save(dd);
-                        toast('🏷️ 已为所选美化添加 ' + tags.length + ' 个标签');
-                        batchSelected.clear();
-                        renderGrid();
+                        saveThen(dd, function () {
+                            toast('🏷️ 已为所选美化添加 ' + tags.length + ' 个标签');
+                            batchSelected.clear();
+                            renderGrid();
+                        });
                     },
                     onClear: function () {
                         var dd = load();
@@ -23079,10 +23269,11 @@
                             var item = getLogicalItem(key, dd);
                             if (item) getItemMetaForWrite(dd, item).tags = [];
                         });
-                        save(dd);
-                        toast('已清除所选美化的标签');
-                        batchSelected.clear();
-                        renderGrid();
+                        saveThen(dd, function () {
+                            toast('已清除所选美化的标签');
+                            batchSelected.clear();
+                            renderGrid();
+                        });
                     },
                 });
             });
@@ -23348,12 +23539,13 @@
                 return;
             }
             if (category && dd.categories.indexOf(category) === -1) dd.categories.push(category);
-            save(dd);
-            batchSelected.clear();
-            closeSheet(sheet);
-            renderCatbar();
-            renderGrid();
-            toast(operationValue === 'new' ? '✅ 已创建系列' : '✅ 已加入系列');
+            saveThen(dd, function () {
+                batchSelected.clear();
+                closeSheet(sheet);
+                renderCatbar();
+                renderGrid();
+                toast(operationValue === 'new' ? '✅ 已创建系列' : '✅ 已加入系列');
+            });
         });
     }
 
@@ -23409,21 +23601,23 @@
             seriesApi.renameSeries(dd, seriesId, name);
             seriesApi.setSeriesCategory(dd, seriesId, category);
             if (category && dd.categories.indexOf(category) === -1) dd.categories.push(category);
-            save(dd);
-            closeSheet(sheet);
-            renderCatbar();
-            renderGrid();
-            toast('✅ 已保存系列');
+            saveThen(dd, function () {
+                closeSheet(sheet);
+                renderCatbar();
+                renderGrid();
+                toast('✅ 已保存系列');
+            });
         });
         sheet.querySelector('#tm-series-dissolve').addEventListener('click', function () {
             if (!confirm('解散系列「' + group.name + '」？\n所有真实美化都会保留。')) return;
             var dd = load();
             seriesApi.dissolveSeries(dd, seriesId);
-            save(dd);
-            if (expandedSeriesId === seriesId) expandedSeriesId = '';
-            closeSheet(sheet);
-            renderGrid();
-            toast('已解散系列，美化均已保留');
+            saveThen(dd, function () {
+                if (expandedSeriesId === seriesId) expandedSeriesId = '';
+                closeSheet(sheet);
+                renderGrid();
+                toast('已解散系列，美化均已保留');
+            });
         });
         sheet.querySelectorAll('.tm-series-member-remove').forEach(function (button) {
             button.addEventListener('click', function () {
@@ -23434,17 +23628,18 @@
                 var dd = load();
                 var result = seriesApi.removeMember(dd, seriesId, target);
                 if (!result.ok) { toast('成员关系已变化，请刷新后重试', true); return; }
-                save(dd);
-                closeSheet(sheet);
-                if (result.dissolved) {
-                    if (expandedSeriesId === seriesId) expandedSeriesId = '';
-                    renderGrid();
-                    toast('系列已自动解散，美化均已保留');
-                } else {
-                    renderGrid();
-                    toast('已移出系列');
-                    openSeriesManageSheet(seriesId);
-                }
+                saveThen(dd, function () {
+                    closeSheet(sheet);
+                    if (result.dissolved) {
+                        if (expandedSeriesId === seriesId) expandedSeriesId = '';
+                        renderGrid();
+                        toast('系列已自动解散，美化均已保留');
+                    } else {
+                        renderGrid();
+                        toast('已移出系列');
+                        openSeriesManageSheet(seriesId);
+                    }
+                });
             });
         });
     }
@@ -23536,13 +23731,14 @@
                     result.pair.id
                 );
             }
-            save(currentData);
-            batchSelected.clear();
-            closeSheet(sheet);
-            renderCatbar();
-            renderGrid();
-            renderBottomStatus();
-            toast('☀️🌙 已合并为「' + name + '」');
+            saveThen(currentData, function () {
+                batchSelected.clear();
+                closeSheet(sheet);
+                renderCatbar();
+                renderGrid();
+                renderBottomStatus();
+                toast('☀️🌙 已合并为「' + name + '」');
+            });
         });
     }
 
@@ -23563,12 +23759,13 @@
         }
         pairsApi.dissolvePair(d, pairId);
         if (bindingsApi) bindingsApi.replacePairReferences(d, pairId, replacementTheme);
-        save(d);
-        if (sheet) closeSheet(sheet);
-        renderCatbar();
-        renderGrid();
-        renderBottomStatus();
-        toast('已解除日夜组合，两个美化均已保留');
+        saveThen(d, function () {
+            if (sheet) closeSheet(sheet);
+            renderCatbar();
+            renderGrid();
+            renderBottomStatus();
+            toast('已解除日夜组合，两个美化均已保留');
+        });
     }
 
     function deleteDayNightPair(pairId, sheet) {
@@ -24535,10 +24732,11 @@
             var currentMeta = currentItem ? getItemMetaForWrite(dd, currentItem) : null;
             if (!currentMeta) { toast('美化已发生变化，请关闭后重试', true); return; }
             currentMeta.starred = !currentMeta.starred;
-            save(dd);
-            refreshStarOperation();
-            refreshSingleItemCard(currentItem.key, { starred: true });
-            toast(currentMeta.starred ? '⭐ 已收藏' : '已取消收藏');
+            saveThen(dd, function () {
+                refreshStarOperation();
+                refreshSingleItemCard(currentItem.key, { starred: true });
+                toast(currentMeta.starred ? '⭐ 已收藏' : '已取消收藏');
+            });
         });
         var managePairButton = sheet.querySelector('#tm-edit-manage-pair');
         if (managePairButton) managePairButton.addEventListener('click', function () {
@@ -24786,7 +24984,7 @@
     }
 
     function mergeImportedAnnotations(imported) {
-        var dd = load();
+        var dd = cloneJson(load());
         metadataApi.ensureThemeMetaDictionary(dd);
         var importedCount = 0;
         var importedBindingCount = 0;
@@ -24870,17 +25068,18 @@
         }
 
         if (relationshipDiagnostics.length > 0) console.warn('[美化管理] 标注备份关系诊断:', relationshipDiagnostics);
-        save(dd);
-        if (bindingController && importedBindingCount) bindingController.reconcile();
-        renderCatbar();
-        renderGrid();
-        renderBottomStatus();
-        toast('✅ 导入成功：' + importedCount + ' 个美化标注' +
-            (importedPairCount ? '，' + importedPairCount + ' 组日夜美化' : '') +
-            (importedSeriesCount ? '，' + importedSeriesCount + ' 个系列' : '') +
-            (skippedImportedSeriesCount ? '；' + skippedImportedSeriesCount + ' 个系列未新增（可能已存在、成员缺失或归属冲突）' : '') +
-            (relationshipDiagnostics.filter(function (item) { return item.severity !== 'info'; }).length ? '；关系诊断见控制台' : '') +
-            (importedBindingCount ? '，' + importedBindingCount + ' 个绑定' : ''));
+        return Promise.resolve(save(dd)).then(function () {
+            if (bindingController && importedBindingCount) bindingController.reconcile();
+            renderCatbar();
+            renderGrid();
+            renderBottomStatus();
+            toast('✅ 导入成功：' + importedCount + ' 个美化标注' +
+                (importedPairCount ? '，' + importedPairCount + ' 组日夜美化' : '') +
+                (importedSeriesCount ? '，' + importedSeriesCount + ' 个系列' : '') +
+                (skippedImportedSeriesCount ? '；' + skippedImportedSeriesCount + ' 个系列未新增（可能已存在、成员缺失或归属冲突）' : '') +
+                (relationshipDiagnostics.filter(function (item) { return item.severity !== 'info'; }).length ? '；关系诊断见控制台' : '') +
+                (importedBindingCount ? '，' + importedBindingCount + ' 个绑定' : ''));
+        }).catch(function () { toast('标注尚未保存，请重试导入；原文件仍可用于恢复', true); });
     }
 
     function openCategoryExportSheet() {
@@ -25349,6 +25548,12 @@
             '<button class="tm-btn tm-btn-outline" id="tm-imp"><i class="fa-solid fa-upload"></i> 导入标注</button>' +
             '</div></div>' +
             '<div class="tm-hint tm-data-hint">※ 标注只包含分类、标签、截图等附加信息；美化包会打包 ST 当前所有主题 JSON，并附带分类等轻量标注</div>' +
+            '<div class="tm-data-group"><div class="tm-data-group-label">本地存储保护</div><div class="tm-hint" id="tm-protection-status"></div><div class="tm-data-grid tm-data-grid-secondary">' +
+            '<button class="tm-btn tm-btn-outline" id="tm-storage-persist">申请持久存储</button>' +
+            '<button class="tm-btn tm-btn-outline" id="tm-storage-retry">重试保存</button>' +
+            '<button class="tm-btn tm-btn-outline" id="tm-recovery-export">导出恢复点</button>' +
+            '<button class="tm-btn tm-btn-outline" id="tm-recovery-restore">恢复旧快照</button></div>' +
+            '<div class="tm-hint tm-data-hint">自动保留一份旧快照，每五分钟最多更新一次；恢复会替换全部标注和设置。清除应用数据或改变访问地址仍可能同时丢失主数据和恢复点，请定期导出文件。头像、背景原文件不包含在此恢复点中。</div></div>' +
             '<div class="tm-data-danger"><div class="tm-data-group-label">危险操作</div>' +
             '<button class="tm-btn tm-btn-danger" id="tm-clear-orphan"><i class="fa-solid fa-broom"></i><span><strong>清除孤儿标注</strong><small>只删除可靠主题清单中已不存在美化的 metadata</small></span></button>' +
             '<button class="tm-btn tm-btn-danger" id="tm-clear-all-annotations"><i class="fa-solid fa-trash-can"></i><span><strong>清空全部标注</strong><small>清空分类、标签、截图等全部附加信息</small></span></button>' +
@@ -25666,19 +25871,21 @@
             reader.onload = function (e) {
                 var dataUrl = e.target.result;
                 uploadImage(dataUrl, function (_err, imageUrl) {
-                    var dd = load(); dd.fabImage = imageUrl || dataUrl; save(dd);
-                    updateFabPreview(dd.fabImage);
-                    refreshFab();
-                    toast('✨ 悬浮球已更新');
+                    var dd = load(); dd.fabImage = imageUrl || dataUrl; saveThen(dd, function () {
+                        updateFabPreview(dd.fabImage);
+                        refreshFab();
+                        toast('✨ 悬浮球已更新');
+                    });
                 });
             };
             reader.readAsDataURL(file);
         });
         fabResetBtn.addEventListener('click', function () {
-            var dd = load(); dd.fabImage = ''; save(dd);
-            updateFabPreview('');
-            refreshFab();
-            toast('悬浮球已恢复默认');
+            var dd = load(); dd.fabImage = ''; saveThen(dd, function () {
+                updateFabPreview('');
+                refreshFab();
+                toast('悬浮球已恢复默认');
+            });
         });
         sheet.querySelector('#tm-fab-size').addEventListener('input', function () {
             var val = parseInt(this.value);
@@ -25688,10 +25895,46 @@
             var dd = load(); dd.fabSize = val; save(dd);
             refreshFab();
         });
+        function refreshStorageProtection() {
+            var state = storageApi.getProtectionState();
+            var labels = { granted: '已获持久存储', 'not-persistent': '尚未获持久存储', 'not-granted': '未获持久存储', unsupported: '宿主不支持持久存储申请', error: '持久存储状态读取失败', unchecked: '持久存储状态待检查' };
+            sheet.querySelector('#tm-protection-status').textContent = (labels[state.persistent] || state.persistent)
+                + (state.pendingWrites ? '；正在写入本地' : (state.unsavedChanges ? '；存在尚未保存的改动' : '；当前无待保存改动'))
+                + (state.backup.status === 'error' ? '；恢复点更新失败，请导出备份' : '');
+        }
+        refreshStorageProtection();
+        sheet.querySelector('#tm-storage-persist').addEventListener('click', function () {
+            var button = this; button.disabled = true;
+            storageApi.requestPersistentStorage().then(function () {
+                button.disabled = false; refreshStorageProtection();
+            });
+        });
+        sheet.querySelector('#tm-storage-retry').addEventListener('click', function () {
+            var button = this; button.disabled = true;
+            Promise.resolve(save(load())).then(function () { toast('已保存到本地'); }, function () {})
+                .then(function () { button.disabled = false; refreshStorageProtection(); });
+        });
+        sheet.querySelector('#tm-recovery-export').addEventListener('click', function () {
+            storageApi.readRecovery().then(function (snapshot) {
+                downloadJsonFile('theme-manager-recovery-' + new Date(snapshot.savedAt).toISOString().slice(0, 10) + '.json', snapshot.data,
+                    function () { toast('恢复点下载已发起，请确认文件已保存'); });
+            }).catch(function (error) { toast(error.message || '恢复点读取失败', true); });
+        });
+        sheet.querySelector('#tm-recovery-restore').addEventListener('click', function () {
+            var button = this; button.disabled = true;
+            storageApi.readRecovery().then(function (snapshot) {
+                if (!confirm('将用 ' + new Date(snapshot.savedAt).toLocaleString() + ' 的本地恢复点替换全部标注和设置。\n建议先导出当前标注。确定恢复？')) return;
+                return storageApi.restoreRecovery(snapshot.savedAt).then(function () {
+                    closeSheet(sheet); renderCatbar(); renderGrid(); renderBottomStatus();
+                    toast('已恢复旧快照并写入本地，请刷新酒馆页面以加载全部设置');
+                });
+            }).catch(function (error) { toast('恢复未完成：' + error.message, true); })
+                .then(function () { button.disabled = false; refreshStorageProtection(); });
+        });
         sheet.querySelector('#tm-exp').addEventListener('click', function () {
             var d2 = load();
             downloadJsonFile('theme-manager-custom-data-' + new Date().toISOString().slice(0, 10) + '.json', d2, function (assetCount) {
-                toast('✅ 已导出' + (assetCount ? '（含 ' + assetCount + ' 张图片）' : ''));
+                toast('下载已发起，请确认文件已保存' + (assetCount ? '（打包 ' + assetCount + ' 张图片）' : ''));
             });
         });
         sheet.querySelector('#tm-imp').addEventListener('click', function () {
@@ -25892,9 +26135,10 @@
                 var seriesState = seriesApi.ensureMutableState(dd);
                 Object.keys(seriesState.groups).forEach(function (id) { seriesState.groups[id].category = ''; });
             }
-            save(dd); closeSheet(sheet);
+            saveThen(dd, function () { closeSheet(sheet);
             fetchThemeList(function () { renderCatbar(); renderGrid(); renderBottomStatus(); });
             toast('已清空全部标注');
+            });
         });
         sheet.querySelector('#tm-open-cats').addEventListener('click', function () { closeSheet(sheet); openCatsSheet(); });
     }
@@ -25956,7 +26200,7 @@
             var cat = dd.categories.splice(from, 1)[0];
             if (to > from) to--;
             dd.categories.splice(to, 0, cat);
-            save(dd); closeSheet(sheet); renderCatbar(); openCatsSheet(); toast('已调整顺序');
+            saveThen(dd, function () { closeSheet(sheet); renderCatbar(); openCatsSheet(); toast('已调整顺序'); });
         }
         function updateTouchInsert(clientY) {
             var items = sheet.querySelectorAll('.tm-cat-item');
@@ -26029,7 +26273,7 @@
             var name = inp.value.trim(); if (!name) return;
             var dd = load();
             if (metadataApi.isReservedCategoryName(name)) { toast('该名称为内部保留名称，请使用其他分类名', true); return; }
-            if (dd.categories.indexOf(name) === -1) { dd.categories.push(name); save(dd); inp.value = ''; closeSheet(sheet); renderCatbar(); openCatsSheet(); toast('分类「' + name + '」已添加'); }
+            if (dd.categories.indexOf(name) === -1) { dd.categories.push(name); saveThen(dd, function () { inp.value = ''; closeSheet(sheet); renderCatbar(); openCatsSheet(); toast('分类「' + name + '」已添加'); }); }
             else toast('分类已存在', true);
         });
         inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') sheet.querySelector('#tm-newadd').click(); });
@@ -26124,7 +26368,7 @@
                     });
                 }
                 if (curCat === name) curCat = '__all__';
-                save(dd); closeSheet(sheet); renderCatbar(); openCatsSheet(); toast('已删除');
+                saveThen(dd, function () { closeSheet(sheet); renderCatbar(); openCatsSheet(); toast('已删除'); });
             });
         });
     }
