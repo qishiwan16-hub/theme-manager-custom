@@ -3297,7 +3297,7 @@
 
     function normalizeDayNightPreference(value) {
         value = isObject(value) ? value : {};
-        var mode = value.mode === 'manual' || value.mode === 'schedule' ? value.mode : 'system';
+        var mode = value.mode === 'manual' || value.mode === 'schedule' || value.mode === 'custom' ? value.mode : 'system';
         var manualVariant = value.manualVariant === 'day' || value.manualVariant === 'night'
             ? value.manualVariant
             : '';
@@ -3323,7 +3323,7 @@
     function resolveDayNightVariant(preference, systemVariant, now) {
         var normalized = normalizeDayNightPreference(preference);
         var fallback = systemVariant === 'night' ? 'night' : 'day';
-        if (normalized.mode === 'system') return fallback;
+        if (normalized.mode === 'system' || normalized.mode === 'custom') return fallback;
         if (normalized.mode === 'manual') return normalized.manualVariant || fallback;
         now = now && typeof now.getHours === 'function' ? now : new Date();
         var current = (now.getHours() * 60) + now.getMinutes();
@@ -3361,6 +3361,7 @@
             name: String(pair.name || dayTheme).trim() || dayTheme,
             dayTheme: dayTheme,
             nightTheme: nightTheme,
+            preferredVariant: pair.preferredVariant === 'day' || pair.preferredVariant === 'night' ? pair.preferredVariant : '',
             meta: normalizeMeta(pair.meta),
         };
     }
@@ -3489,6 +3490,7 @@
             name: name,
             dayTheme: dayTheme,
             nightTheme: nightTheme,
+            preferredVariant: input.preferredVariant,
             meta: input.meta || mergeInitialMeta(data, dayTheme, nightTheme),
         }, id);
         if (!pair) return { ok: false, reason: 'invalid' };
@@ -3656,6 +3658,7 @@
                 themeNames: [pair.dayTheme, pair.nightTheme],
                 dayPresent: dayPresent,
                 nightPresent: nightPresent,
+                preferredVariant: pair.preferredVariant,
                 meta: pair.meta,
             });
         });
@@ -3709,6 +3712,7 @@
             name: pair.name,
             dayTheme: pair.dayTheme,
             nightTheme: pair.nightTheme,
+            preferredVariant: pair.preferredVariant === 'day' || pair.preferredVariant === 'night' ? pair.preferredVariant : '',
             meta: normalizeMeta(pair.meta),
         };
     }
@@ -3777,6 +3781,7 @@
                 name: pair.name,
                 dayTheme: pair.dayTheme,
                 nightTheme: pair.nightTheme,
+                preferredVariant: pair.preferredVariant,
                 meta: pair.meta,
             });
             if (result.ok) {
@@ -16042,6 +16047,48 @@
                 global.addEventListener('popstate', back);
             });
         }
+        function chooseThemeVariant(config) {
+            var variant = config.variant === 'night' ? 'night' : 'day';
+            if (!config.askVariant) {
+                return chooseBackground(config[variant].meta).then(function (background) {
+                    return { variant: variant, themeName: config[variant].themeName, background: background };
+                });
+            }
+            return new Promise(function (resolve) {
+                var done = false, background = '';
+                var sheet = opts.createSheet('<div class="tm-sheet-title">选择本次日夜版本与背景</div><p class="tm-hint">仅本次使用，不改变固定版本或默认背景。取消会保留当前美化。</p><div class="tm-field"><label>日夜版本</label><select data-version><option value="day">日间</option><option value="night">夜间</option></select></div><div data-backgrounds></div><button type="button" class="tm-btn tm-btn-safe" data-confirm>确认应用</button><button type="button" class="tm-btn tm-btn-outline" data-cancel>取消</button>');
+                var versionInput = sheet.querySelector('[data-version]');
+                versionInput.value = variant;
+                function render() {
+                    var meta = normalize(JSON.parse(JSON.stringify(config[variant].meta || {})));
+                    background = meta.defaultBackgroundName;
+                    var list = meta.backgroundNames;
+                    sheet.querySelector('[data-backgrounds]').innerHTML = list.length > 1 ? '<div class="tm-field"><label>本次背景</label>' + list.map(function (name, i) {
+                        return '<label class="tm-bg-bind-row"><input type="radio" name="tm-variant-background" data-background="' + i + '"' + (name === background ? ' checked' : '') + '><span class="tm-bg-bind-card">' + opts.backgrounds().buildBackgroundBindHtml(name, { selectedHint: name === meta.defaultBackgroundName ? '默认背景' : '仅本次使用' }) + '</span></label>';
+                    }).join('') + '</div>' : '';
+                    sheet.querySelectorAll('[data-background]').forEach(function (input) {
+                        input.onchange = function () { if (input.checked) background = list[Number(input.dataset.background)]; };
+                    });
+                }
+                function finish(choice) {
+                    if (done) return;
+                    done = true;
+                    global.document.removeEventListener('keydown', keydown, true);
+                    global.removeEventListener('popstate', back);
+                    opts.closeSheet(sheet, { force: true });
+                    resolve(choice);
+                }
+                function keydown(event) { if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); finish(null); } }
+                function back() { finish(null); }
+                versionInput.onchange = function () { variant = versionInput.value === 'night' ? 'night' : 'day'; render(); };
+                sheet.querySelector('[data-confirm]').onclick = function () { finish({ variant: variant, themeName: config[variant].themeName, background: background }); };
+                sheet.querySelector('[data-cancel]').onclick = function () { finish(null); };
+                opts.setBeforeClose(sheet, function () { finish(null); return false; });
+                global.document.addEventListener('keydown', keydown, true);
+                global.addEventListener('popstate', back);
+                render();
+            });
+        }
         function editBackgrounds(meta, onChange) {
             normalize(meta);
             var sheet = opts.createSheet('<div class="tm-sheet-title">绑定多个背景</div><p class="tm-hint">按添加顺序保存。删除默认后使用剩余第一张。完成后请在美化编辑页点击保存。</p><div data-list></div><button type="button" class="tm-btn tm-btn-outline" data-add>添加背景</button><button type="button" class="tm-btn tm-btn-safe" data-done>完成</button>');
@@ -16117,7 +16164,7 @@
             } catch (error) { log('读取美化脚本列表', false, { error: error.message }); opts.toast(error.message, true); }
         }
         if (owned.size || active.size) { helperRef = global.TavernHelper || null; startWatch(); }
-        return { sync: sync, chooseBackground: chooseBackground, editBackgrounds: editBackgrounds, editScripts: editScripts };
+        return { sync: sync, chooseThemeVariant: chooseThemeVariant, chooseBackground: chooseBackground, editBackgrounds: editBackgrounds, editScripts: editScripts };
     };
 })(window);
 
@@ -17068,6 +17115,8 @@
     var backgroundsApi = null;
     var themeAssetsApi = null;
     var manualBackgroundIntent = 0;
+    var customPairVariants = Object.create(null);
+    var pendingPairPreferences = Object.create(null);
     var uiSheetsApi = null;
     var uiEventsApi = null;
     var supportReady = false;
@@ -17717,8 +17766,39 @@
         return pairsApi.resolveDayNightVariant(load().dayNightPreference, readSystemDayNightVariant(), new Date());
     }
 
-    function getPreferredPairVariant() {
+    function getPreferredPairVariant(pairId) {
+        var d = load();
+        if (pairsApi.normalizeDayNightPreference(d.dayNightPreference).mode === 'custom') {
+            var current = getCurrentThemeName();
+            var pair = pairId ? pairsApi.getPair(d, pairId) : pairsApi.findPairByTheme(d, current);
+            if (pair) {
+                var preference = getPairPreference(pair);
+                if (preference) return preference;
+                if (customPairVariants[pair.id]) return customPairVariants[pair.id].variant;
+                if (current === pair.dayTheme) return 'day';
+                if (current === pair.nightTheme) return 'night';
+            }
+        }
         return colorSchemeWatcher ? colorSchemeWatcher.getVariant() : resolveConfiguredDayNightVariant();
+    }
+
+    function getPairPreference(pair) {
+        var pending = pair && pendingPairPreferences[pair.id];
+        return pending ? pending.preferredVariant : (pair && pair.preferredVariant || '');
+    }
+
+    function beginPairPreferenceSave(pairId) {
+        var pair = pairsApi.getPair(load(), pairId);
+        var pending = { preferredVariant: getPairPreference(pair) };
+        pendingPairPreferences[pairId] = pending;
+        return function (persisted) {
+            if (pendingPairPreferences[pairId] !== pending) return;
+            if (!persisted) {
+                var current = pairsApi.getPairForWrite(load(), pairId);
+                if (current) current.preferredVariant = pending.preferredVariant;
+            }
+            delete pendingPairPreferences[pairId];
+        };
     }
 
     function persistDayNightPreference(next, reason, deferReconcile) {
@@ -19480,11 +19560,37 @@
         return global.confirm('确认切换到美化「' + String(displayName || '') + '」吗？');
     }
 
-    function applyManualTheme(themeName, cb) {
+    function applyManualTheme(themeName, cb, item) {
         var intent = ++manualBackgroundIntent;
-        themeAssetsApi.chooseBackground(peekMeta(load(), themeName)).then(function (background) {
+        var d = load();
+        var pair = item && item.kind === 'pair' ? pairsApi.getPair(d, item.pairId) : null;
+        var custom = pair && pairsApi.normalizeDayNightPreference(d.dayNightPreference).mode === 'custom';
+        var selection;
+        if (custom) {
+            selection = themeAssetsApi.chooseThemeVariant({
+                variant: getPairPreference(pair) || getPreferredPairVariant(pair.id),
+                askVariant: !getPairPreference(pair),
+                day: { themeName: pair.dayTheme, meta: peekMeta(d, pair.dayTheme) },
+                night: { themeName: pair.nightTheme, meta: peekMeta(d, pair.nightTheme) },
+            });
+        } else {
+            selection = themeAssetsApi.chooseBackground(peekMeta(d, themeName)).then(function (background) {
+                return { themeName: themeName, background: background };
+            });
+        }
+        selection.then(function (choice) {
             if (intent !== manualBackgroundIntent) { if (cb) cb(false, 'superseded'); return; }
-            applyManualThemeWithBackground(themeName, cb, background);
+            if (!choice) { if (cb) cb(false, 'cancelled'); return; }
+            var previous = custom ? customPairVariants[pair.id] : null;
+            // Resolve the pending logical target to this choice during native theme events.
+            if (custom) customPairVariants[pair.id] = choice;
+            applyManualThemeWithBackground(choice.themeName, function (ok, reason, error) {
+                if (!ok && custom && customPairVariants[pair.id] === choice) {
+                    if (previous) customPairVariants[pair.id] = previous;
+                    else delete customPairVariants[pair.id];
+                }
+                if (cb) cb(ok, reason, error);
+            }, choice.background);
         });
     }
 
@@ -22758,7 +22864,7 @@
                     refreshSingleItemCard(item.key, { recent: true, freq: true });
                     renderBottomStatus();
                     updateBtn();
-                } else if (reason !== 'superseded') {
+                } else if (reason !== 'superseded' && reason !== 'cancelled') {
                     if (global.ThemeMgrDiagnostics) global.ThemeMgrDiagnostics.recordOperation('切换美化「' + item.name + '」', false, { reason: reason, error: error && error.message ? error.message : '' });
                     if (reason === 'incomplete') toast('主题尚未完整加载，不能安全切换', true);
                     else if (reason === 'load-failed') toast('主题加载失败：' + (error && error.message ? error.message : '已保留当前主题'), true);
@@ -22766,7 +22872,7 @@
                     else if (reason === 'verify-failed') toast('主题状态或视觉验证失败，未切换绑定背景', true);
                     else toast('切换失败，请重试', true);
                 }
-            });
+            }, item);
         });
         area._tmGridDelegatedBound = true;
     }
@@ -24048,6 +24154,7 @@
             '<div class="tm-field"><label>备注</label><textarea id="tm-ddesc" rows="2" placeholder="主题特点、适用场景等">' + esc(meta.description || '') + '</textarea></div>';
         var operationFieldsHtml =
             '<div class="tm-edit-operation-list">' +
+            (pair ? '<div class="tm-field"><label>自定义模式下的本组版本</label><select id="tm-pair-preferred-variant"><option value=""' + (!pair.preferredVariant ? ' selected' : '') + '>每次询问</option><option value="day"' + (pair.preferredVariant === 'day' ? ' selected' : '') + '>固定日间</option><option value="night"' + (pair.preferredVariant === 'night' ? ' selected' : '') + '>固定夜间</option></select><div class="tm-hint">保存后生效；请在设置中选择自定义切换方式。</div></div>' : '') +
             '<button type="button" class="tm-edit-operation" id="tm-edit-star"><span><i class="fa-solid fa-star"></i><strong>' + (meta.starred ? '取消收藏' : '收藏美化') + '</strong></span><i class="fa-solid fa-chevron-right"></i></button>' +
             (pair
                 ? '<button type="button" class="tm-edit-operation tm-edit-operation-danger" id="tm-edit-manage-pair"><span><i class="fa-solid fa-circle-half-stroke"></i><strong>管理日夜组合</strong><small>解除组合或删除整组</small></span><i class="fa-solid fa-chevron-right"></i></button>'
@@ -24057,8 +24164,8 @@
         var sheet = createSheet([
             '<div class="tm-sheet-title tm-edit-sheet-title"><span><i class="fa-solid fa-pen"></i>编辑美化</span>' +
             (pair ? '<div class="tm-day-night-toggle" role="group" aria-label="切换日夜版本">' +
-                '<button type="button" data-variant="day" class="' + (selectedVariant === 'day' ? 'on' : '') + '" title="切换并固定为日间版"><i class="fa-solid fa-sun"></i></button>' +
-                '<button type="button" data-variant="night" class="' + (selectedVariant === 'night' ? 'on' : '') + '" title="切换并固定为夜间版"><i class="fa-solid fa-moon"></i></button>' +
+                '<button type="button" data-variant="day" class="' + (selectedVariant === 'day' ? 'on' : '') + '" title="编辑日间版资源"><i class="fa-solid fa-sun"></i></button>' +
+                '<button type="button" data-variant="night" class="' + (selectedVariant === 'night' ? 'on' : '') + '" title="编辑夜间版资源"><i class="fa-solid fa-moon"></i></button>' +
                 '</div>' : '') + '</div>',
             '<div class="tm-field"><label>美化名称</label><input type="text" id="tm-edit-name" maxlength="80" value="' + esc(pair ? pair.name : item.name) + '" /></div>',
             buildDisclosureHtml('tm-edit-annotation-section', '标注信息', 'fa-note-sticky', annotationFieldsHtml),
@@ -24330,6 +24437,7 @@
                 author: sheet.querySelector('#tm-dauthor').value.trim(),
                 description: sheet.querySelector('#tm-ddesc').value.trim(),
                 tags: editTags.slice(),
+                preferredVariant: pair ? sheet.querySelector('#tm-pair-preferred-variant').value : '',
                 variants: cloneJson(variantDrafts),
             };
         }
@@ -24354,22 +24462,10 @@
             sheet.querySelectorAll('.tm-day-night-toggle button').forEach(function (button) {
                 button.addEventListener('click', function () {
                     var variant = button.dataset.variant === 'night' ? 'night' : 'day';
-                    var preference = pairsApi.normalizeDayNightPreference(load().dayNightPreference);
                     if (variant !== selectedVariant) {
                         captureVariantDraft();
                         loadVariantDraft(variant);
                     }
-                    if (preference.mode === 'manual' && preference.manualVariant === variant) return;
-                    persistManualDayNightVariant(variant, 'editor-manual-switch', true);
-                    applyManualTheme(themeName, function (ok, reason) {
-                        if (ok) {
-                            renderGrid();
-                            renderBottomStatus();
-                            updateBtn();
-                        } else if (reason !== 'superseded') {
-                            toast('无法应用' + (variant === 'night' ? '夜间版' : '日间版') + '，当前美化已保留', true);
-                        }
-                    });
                 });
             });
         }
@@ -24617,6 +24713,7 @@
                 shared.tags = saveTicket.snapshot.tags.slice();
                 if (refreshedItem.kind === 'pair') {
                     pairsApi.renamePair(dd, refreshedItem.pairId, requestedName);
+                    pairsApi.getPairForWrite(dd, refreshedItem.pairId).preferredVariant = saveTicket.snapshot.preferredVariant;
                     ['day', 'night'].forEach(function (variant) {
                         var result = uploaded[variant];
                         var variantMeta = ensureMeta(dd, result.themeName);
@@ -24638,14 +24735,18 @@
                     shared.thumbData = ordinary.thumbData;
                     shared.crop = ordinary.crop;
                 }
+                var settlePairPreference = refreshedItem.kind === 'pair'
+                    ? beginPairPreferenceSave(refreshedItem.pairId) : function () {};
                 var persist;
                 try {
                     persist = save(dd);
                 } catch (err) {
+                    settlePairPreference(false);
                     handlePersistFailure(saveTicket.token, err);
                     return;
                 }
                 Promise.resolve(persist).then(function () {
+                    settlePairPreference(true);
                     if (!editorSession.completeSave(saveTicket.token, saveTicket.snapshot)) return;
                     if (window.ThemeMgrDiagnostics) window.ThemeMgrDiagnostics.recordOperation('保存美化背景与脚本绑定', true, { themes: refreshedItem.themeNames.slice() });
                     closeSheet(sheet, { force: true });
@@ -24657,6 +24758,16 @@
                     };
                     var currentTheme = getCurrentThemeName();
                     if (refreshedItem.themeNames.indexOf(currentTheme) !== -1) {
+                        var savedPair = refreshedItem.kind === 'pair' ? pairsApi.getPair(load(), refreshedItem.pairId) : null;
+                        var fixedTheme = savedPair && savedPair.preferredVariant && pairsApi.normalizeDayNightPreference(load().dayNightPreference).mode === 'custom'
+                            ? pairsApi.getVariantTheme(load(), savedPair.id, savedPair.preferredVariant) : '';
+                        if (fixedTheme && fixedTheme !== currentTheme) {
+                            applyManualThemeWithBackground(fixedTheme, function (ok, reason) {
+                                toast(ok ? '✨ 已保存并应用固定版本' : '已保存；固定版本未能应用：' + reason, !ok);
+                                renderCatbar(); refreshSingleItemCard(refreshedItem.key, editEffects); renderBottomStatus(); updateBtn();
+                            });
+                            return;
+                        }
                         themeAssetsApi.sync(currentTheme, function () { return getCurrentThemeName() === currentTheme; });
                         applyBoundBackground(currentTheme, function () {
                             toast('✨ 已保存');
@@ -24667,6 +24778,7 @@
                         renderCatbar(); refreshSingleItemCard(refreshedItem.key, editEffects);
                     }
                 }).catch(function (err) {
+                    settlePairPreference(false);
                     handlePersistFailure(saveTicket.token, err);
                 });
             }
@@ -25170,12 +25282,13 @@
             '<option value="system"' + (dayNightPreference.mode === 'system' ? ' selected' : '') + '>跟随系统</option>' +
             '<option value="manual"' + (dayNightPreference.mode === 'manual' ? ' selected' : '') + '>手动切换</option>' +
             '<option value="schedule"' + (dayNightPreference.mode === 'schedule' ? ' selected' : '') + '>自定义时间</option>' +
-            '</select><div class="tm-hint">所有日夜美化组合共用同一种切换方式。</div></div>' +
+            '<option value="custom"' + (dayNightPreference.mode === 'custom' ? ' selected' : '') + '>自定义</option>' +
+            '</select><div class="tm-hint">自定义：在编辑美化的其他操作中，为每组固定版本或设置每次询问；点击时的选择仅本次生效。</div></div>' +
             '<div class="tm-day-night-setting-detail" id="tm-day-night-manual"' + (dayNightPreference.mode === 'manual' ? '' : ' hidden') + '>' +
             '<div class="tm-day-night-setting-toggle" role="group" aria-label="手动选择日间或夜间">' +
             '<button type="button" data-variant="day" class="' + (displayedManualVariant === 'day' ? 'on' : '') + '"><i class="fa-solid fa-sun"></i> 日间</button>' +
             '<button type="button" data-variant="night" class="' + (displayedManualVariant === 'night' ? 'on' : '') + '"><i class="fa-solid fa-moon"></i> 夜间</button>' +
-            '</div><div class="tm-hint">选择会永久保存；也可以在日夜美化的编辑面板中直接切换。</div></div>' +
+            '</div><div class="tm-hint">所有组合使用此处选择的版本；设置会永久保存。</div></div>' +
             '<div class="tm-day-night-setting-detail" id="tm-day-night-schedule"' + (dayNightPreference.mode === 'schedule' ? '' : ' hidden') + '>' +
             '<div class="tm-day-night-time-grid">' +
             '<div class="tm-field"><label>日间开始</label><input type="time" id="tm-day-night-day-start" value="' + esc(dayNightPreference.dayStart) + '" /></div>' +
@@ -25321,7 +25434,7 @@
         dayNightModeInput.addEventListener('change', function () {
             var preference = pairsApi.normalizeDayNightPreference(load().dayNightPreference);
             var previousVariant = getPreferredPairVariant();
-            preference.mode = this.value === 'manual' || this.value === 'schedule' ? this.value : 'system';
+            preference.mode = this.value === 'manual' || this.value === 'schedule' || this.value === 'custom' ? this.value : 'system';
             if (preference.mode === 'manual' && !preference.manualVariant) preference.manualVariant = previousVariant;
             persistDayNightPreference(preference, 'settings-mode');
             syncDayNightSettingControls();
