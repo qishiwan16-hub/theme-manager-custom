@@ -53,7 +53,7 @@ async function harness({ initial = new Map(), navigator = {}, idb, localStore } 
         ensureDefaults: value => Object.assign({ themeMeta: {}, categories: [] }, value || {}),
         getPostHeaders: () => ({}), localStore, now: () => now });
     await api.initStorage();
-    return { api, values, fail(key) { failKey = key; }, advance() { now += 300001; } };
+    return { api, values, context, fail(key) { failKey = key; }, advance() { now += 300001; } };
 }
 
 test('persistent storage is requested explicitly and reports a granted result', async () => {
@@ -212,4 +212,20 @@ test('UI save helper captures data immediately and distinguishes rendering failu
     assert.ok(captured.themeMeta.before); assert.equal(captured.themeMeta.after, undefined);
     await write; assert.ok(messages.some(message => message.includes('已保存')));
     assert.ok(messages.every(message => !message.includes('尚未持久化')));
+});
+
+test('TT IndexedDB save detaches queued data without serializing embedded preview images', async () => {
+    const idb = fakeIDB();
+    const h = await harness({ idb });
+    vm.runInNewContext('JSON.stringify = function () { throw new Error("image serialization during IndexedDB save"); };', h.context);
+    const next = data('large');
+    next.themeMeta.large.imageData += 'ABCD'.repeat(262144);
+    const expectedImage = next.themeMeta.large.imageData;
+    const write = h.api.save(next);
+    next.themeMeta.large.imageData = 'changed after click';
+    next.categories.push('changed after click');
+    await write;
+    assert.equal(idb.records.get('main').themeMeta.large.imageData, expectedImage);
+    assert.deepEqual(idb.records.get('main').categories, ['kept']);
+    assert.equal(h.api.getProtectionState().unsavedChanges, false);
 });

@@ -625,3 +625,69 @@ test('pending change from ask to fixed still asks, and cancel applies nothing', 
     assert.equal((await pending).ok, false); assert.equal(main.operations.length, 0);
     settle(false); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, '');
 });
+
+test('TT editor snapshots keep image strings without JSON serialization and remain detached', () => {
+    const h = harness(); vm.runInContext(moduleSource('01') + moduleSource('08'), h.context);
+    const image = 'data:image/png;base64,' + 'ABCD'.repeat(262144);
+    const draft = { variants: { day: { imageData: image, backgroundNames: ['old'], crop: { x: 1 } } } };
+    // Throw on serialization: covers both snapshot cloning and dirty checks.
+    vm.runInContext('JSON.stringify = function () { throw new Error("image serialization during editing"); };', h.context);
+    const detached = h.ns.themeSchema.cloneValue(draft);
+    const session = h.ns.editorDraft.createSession(detached);
+    assert.equal(session.isDirty(draft), false);
+    draft.variants.day.backgroundNames.push('new');
+    assert.equal(session.isDirty(draft), true);
+    assert.deepEqual(clone(detached.variants.day.backgroundNames), ['old']);
+    const ticket = session.beginSave(draft);
+    draft.variants.day.crop.x = 2;
+    assert.equal(ticket.snapshot.variants.day.crop.x, 1);
+    assert.equal(ticket.snapshot.variants.day.imageData, image);
+    assert.equal(session.completeSave(ticket.token, ticket.snapshot), true);
+    assert.equal(session.isDirty(ticket.snapshot), false);
+    assert.equal(session.isDirty(draft), true);
+});
+
+test('TT editor dirty checking ignores object key order and catches nested image and array changes', () => {
+    const h = harness(); vm.runInContext(moduleSource('08'), h.context);
+    const session = h.ns.editorDraft.createSession({ imageData: 'old', names: ['a', 'b'], optional: undefined });
+    assert.equal(session.isDirty({ names: ['a', 'b'], imageData: 'old' }), false);
+    assert.equal(session.isDirty({ names: ['b', 'a'], imageData: 'old' }), true);
+    assert.equal(session.isDirty({ names: ['a', 'b'], imageData: 'new' }), true);
+});
+
+test('TT binding cards request lazy thumbnails instead of original backgrounds', () => {
+    const h = harness(); vm.runInContext(moduleSource('26'), h.context);
+    const runtime = h.ns.createBackgrounds({ ...h.opts, imageLoader: { PLACEHOLDER_SRC: 'placeholder' } });
+    const html = runtime.buildBackgroundBindHtml('large #1.png');
+    assert.ok(html.includes('/thumbnail?type=bg&amp;file=large%20%231.png'));
+    assert.ok(html.includes('loading="lazy"'));
+    assert.ok(!html.includes('background-image'));
+    assert.ok(!html.includes('backgrounds/'));
+});
+
+test('TT unavailable thumbnails never fall back to full-size original images', async () => {
+    const h = harness(); vm.runInContext(moduleSource('26'), h.context);
+    let fetches = 0, originalPaths = 0;
+    h.window.fetch = async () => { fetches++; return { ok: false }; };
+    h.window.__TAURITAVERN_BACKGROUND_PATH__ = () => { originalPaths++; return '/huge-original'; };
+    const runtime = h.ns.createBackgrounds({ ...h.opts, imageLoader: { PLACEHOLDER_SRC: 'placeholder' } });
+    assert.equal(await runtime.getBackgroundThumbnailSource('large.png'), 'placeholder');
+    assert.equal(await runtime.getBackgroundThumbnailSource('large.png'), 'placeholder');
+    assert.equal(fetches, 1); assert.equal(originalPaths, 0);
+});
+
+test('TT saving an unchanged current background does not reapply it or resave host settings', async () => {
+    const data = { themeMeta: { A: { backgroundName: 'same.png' } } };
+    const h = harness({ data }); vm.runInContext(moduleSource('26'), h.context);
+    let assignments = 0, hostSaves = 0;
+    let current = 'url("backgrounds/same.png")';
+    const element = { style: { get backgroundImage() { return current; }, set backgroundImage(value) { assignments++; current = value; } } };
+    h.document.getElementById = id => id === 'bg1' ? element : null;
+    const bg = { background_settings: { name: 'same.png', url: current } };
+    const runtime = h.ns.createBackgrounds({ ...h.opts, load: () => data, setControlValue() {},
+        loadBackgroundModules: async () => [bg, { saveSettingsDebounced() { hostSaves++; } }] });
+    const apply = () => new Promise(resolve => runtime.applyBoundBackground('A', resolve));
+    assert.equal(await apply(), true); assert.equal(assignments, 0); assert.equal(hostSaves, 0);
+    current = 'url("backgrounds/other.png")';
+    assert.equal(await apply(), true); assert.equal(assignments, 1); assert.equal(hostSaves, 1);
+});

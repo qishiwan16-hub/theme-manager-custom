@@ -163,9 +163,13 @@
     }
 
     function cloneValue(value) {
-        if (value === undefined) return undefined;
         if (value === null || typeof value !== 'object') return value;
-        try { return JSON.parse(JSON.stringify(value)); } catch (e) { return value; }
+        if (Array.isArray(value)) return value.map(cloneValue);
+        var copy = {};
+        Object.keys(value).forEach(function (key) {
+            Object.defineProperty(copy, key, { value: cloneValue(value[key]), enumerable: true, writable: true, configurable: true });
+        });
+        return copy;
     }
 
     function cloneJson(value) {
@@ -3168,7 +3172,13 @@
     var ns = global.ThemeMgrModules = global.ThemeMgrModules || {};
 
     function clone(value) {
-        return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+        if (value === null || typeof value !== 'object') return value;
+        if (Array.isArray(value)) return value.map(clone);
+        var copy = {};
+        Object.keys(value).forEach(function (key) {
+            Object.defineProperty(copy, key, { value: clone(value[key]), enumerable: true, writable: true, configurable: true });
+        });
+        return copy;
     }
 
     function stableValue(value) {
@@ -3185,15 +3195,25 @@
         return JSON.stringify(stableValue(value));
     }
 
+    function sameValue(left, right) {
+        if (left === right) return true;
+        if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+        if (Array.isArray(left) !== Array.isArray(right)) return false;
+        var keys = Object.keys(left).filter(function (key) { return left[key] !== undefined; });
+        var otherKeys = Object.keys(right).filter(function (key) { return right[key] !== undefined; });
+        return keys.length === otherKeys.length && keys.every(function (key) {
+            return Object.prototype.hasOwnProperty.call(right, key) && sameValue(left[key], right[key]);
+        });
+    }
+
     function createSession(initialSnapshot) {
         var baseline = clone(initialSnapshot);
-        var baselineFingerprint = fingerprint(baseline);
         var generation = 0;
         var savingToken = 0;
         var closed = false;
 
         function isDirty(snapshot) {
-            return fingerprint(snapshot) !== baselineFingerprint;
+            return !sameValue(snapshot, baseline);
         }
 
         function beginSave(snapshot) {
@@ -3210,7 +3230,6 @@
         function completeSave(token, snapshot) {
             if (!isCurrent(token)) return false;
             baseline = clone(snapshot);
-            baselineFingerprint = fingerprint(baseline);
             savingToken = 0;
             return true;
         }
@@ -6079,8 +6098,13 @@
         }
 
         function cloneValue(value) {
-            if (value === undefined) return undefined;
-            try { return JSON.parse(JSON.stringify(value)); } catch (e) { return value; }
+            if (value === null || typeof value !== 'object') return value;
+            if (Array.isArray(value)) return value.map(cloneValue);
+            var copy = {};
+            Object.keys(value).forEach(function (key) {
+                Object.defineProperty(copy, key, { value: cloneValue(value[key]), enumerable: true, writable: true, configurable: true });
+            });
+            return copy;
         }
 
         function normalizeSyncState(value) {
@@ -16405,7 +16429,8 @@
                 if (!source) throw new Error('background thumbnail is empty');
                 return source;
             }).catch(function () {
-                return getBackgroundPath(backgroundName);
+                // Never decode the full original as a thumbnail fallback in TT.
+                return imageLoaderApi.PLACEHOLDER_SRC;
             });
             backgroundThumbnailCache.set(backgroundName, promise);
             while (backgroundThumbnailCache.size > BACKGROUND_THUMBNAIL_CACHE_LIMIT) {
@@ -16538,7 +16563,7 @@
         function buildBackgroundBindHtml(backgroundName, labels) {
             labels = labels || {};
             var thumb = backgroundName
-                ? '<div class="tm-bg-bind-thumb" style="background-image:' + esc(getBackgroundCssUrl(backgroundName)) + '"></div>'
+                ? '<div class="tm-bg-bind-thumb"><img src="/thumbnail?type=bg&amp;file=' + esc(encodeURIComponent(backgroundName)) + '" alt="" loading="lazy" decoding="async" style="width:100%;height:100%;object-fit:cover"></div>'
                 : '<div class="tm-bg-bind-thumb empty"><i class="fa-regular fa-image"></i></div>';
             var title = backgroundName ? esc(backgroundName) : esc(labels.emptyTitle || '不绑定背景');
             var sub = backgroundName ? esc(labels.selectedHint || '点击更换绑定壁纸') : esc(labels.emptyHint || '点击选择 ST 已导入壁纸');
@@ -16695,6 +16720,12 @@
                     if (isCurrent && !isCurrent()) { if (cb) cb(false, 'superseded'); return; }
                     var bgMod = mods[0];
                     var scriptMod = mods[1];
+                    var currentBg = global.document.getElementById('bg1');
+                    if (bgMod.background_settings && bgMod.background_settings.name === backgroundName &&
+                        bgMod.background_settings.url === url && currentBg && currentBg.style.backgroundImage === url) {
+                        if (cb) cb(true);
+                        return;
+                    }
                     if (bgMod.background_settings) {
                         bgMod.background_settings.name = backgroundName;
                         bgMod.background_settings.url = url;
