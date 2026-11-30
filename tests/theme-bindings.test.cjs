@@ -337,6 +337,8 @@ test('dedicated folder creation is explicit and never duplicates an existing fol
 test('successful native background deletion emits a binding update, rejected deletion does not', async () => {
     let response = { ok: true, status: 200 }; const received = [];
     const window = Object.assign(events(), { document: { getElementById: () => null }, location: { href: 'http://localhost:8000/' }, fetch: async () => response });
+    window.URL = URL;
+    window.CustomEvent = class { constructor(type, options) { this.type = type; this.detail = options.detail; } };
     window.dispatchEvent = event => window.emit(event.type, event);
     window.addEventListener('theme-manager-background-deleted', event => received.push(event.detail.name));
     const context = vm.createContext({ window, performance, URL, CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } } });
@@ -690,4 +692,90 @@ test('TT saving an unchanged current background does not reapply it or resave ho
     assert.equal(await apply(), true); assert.equal(assignments, 0); assert.equal(hostSaves, 0);
     current = 'url("backgrounds/other.png")';
     assert.equal(await apply(), true); assert.equal(assignments, 1); assert.equal(hostSaves, 1);
+});
+
+test('script sync reports supersession before work and inside a delayed updater', async () => {
+    const h = harness({ trees: fixtures(), data: themeData() });
+    assert.equal((await h.api.sync('A', () => false)).reason, 'superseded'); assert.equal(h.updates(), 0);
+    let current = true;
+    const update = h.window.TavernHelper.updateScriptTreesWith;
+    h.window.TavernHelper.updateScriptTreesWith = function (fn, options) { current = false; return update(fn, options); };
+    assert.equal((await h.api.sync('A', () => current)).reason, 'superseded');
+    assert.equal(script(h, 'a').enabled, false);
+});
+
+function backgroundHarness(extra = {}) {
+    const h = harness({ data: themeData() }); vm.runInContext(moduleSource('26'), h.context);
+    const settings = { name: '', url: '' }, bg = { style: {} }; let loads = 0, saves = 0;
+    h.document.getElementById = id => id === 'bg1' ? bg : null;
+    const options = { load: () => h.data, save: () => Promise.resolve(), toast: (...args) => h.messages.push(args),
+        getCurrentThemeName: () => 'A', setControlValue() {}, getPostHeaders: () => Promise.resolve({}),
+        loadBackgroundModules: () => { loads++; return Promise.resolve([{ background_settings: settings }, { saveSettingsDebounced() { saves++; } }]); }, ...extra };
+    const api = h.ns.createBackgrounds(options);
+    return { ...h, api, settings, bg, options, loads: () => loads, saves: () => saves };
+}
+test('background saves use cached modules and report scheduled rather than durable host persistence', async () => {
+    const h = backgroundHarness();
+    assert.equal((await h.api.applyBackgroundName('one.jpg')).hostSave, 'scheduled-not-confirmed');
+    await h.api.applyBackgroundName('two.jpg'); assert.equal(h.loads(), 1); assert.equal(h.saves(), 2);
+});
+test('failed background module load is cached and visual fallback is explicit', async () => {
+    let loads = 0; const h = backgroundHarness({ loadBackgroundModules() { loads++; throw new Error('module unavailable'); } });
+    assert.equal((await h.api.applyBackgroundName('one.jpg')).reason, 'visual-only');
+    assert.equal((await h.api.applyBackgroundName('two.jpg')).reason, 'visual-only'); assert.equal(loads, 1);
+    assert.match(h.bg.style.backgroundImage, /two\.jpg/);
+});
+test('failed host save is retried for the same background even if DOM and settings already match', async () => {
+    let attempts = 0; const settings = {};
+    const h = backgroundHarness({ loadBackgroundModules: () => [{ background_settings: settings }, { saveSettingsDebounced() { if (++attempts === 1) throw new Error('save failed'); } }] });
+    assert.equal((await h.api.applyBackgroundName('one.jpg')).reason, 'visual-only');
+    assert.equal((await h.api.applyBackgroundName('one.jpg')).hostSave, 'scheduled-not-confirmed'); assert.equal(attempts, 2);
+    assert.equal((await h.api.applyBackgroundName('one.jpg')).reason, 'unchanged'); assert.equal(attempts, 2);
+});
+test('background DOM exceptions are returned as failures', async () => {
+    const h = backgroundHarness(); Object.defineProperty(h.bg.style, 'backgroundImage', { set() { throw new Error('DOM rejected'); } });
+    const result = await h.api.applyBackgroundName('one.jpg'); assert.equal(result.ok, false); assert.equal(result.reason, 'visual-apply-failed');
+});
+test('new background application and a no-background selection cancel older pending work', async () => {
+    let resolve; const h = backgroundHarness({ loadBackgroundModules: () => new Promise(r => { resolve = r; }) });
+    const old = h.api.applyBackgroundName('old.jpg'); await Promise.resolve();
+    const next = h.api.applyBackgroundName('new.jpg'); await Promise.resolve();
+    resolve([{ background_settings: h.settings }, { saveSettingsDebounced() {} }]);
+    assert.equal((await old).reason, 'superseded'); assert.equal((await next).ok, true); assert.match(h.bg.style.backgroundImage, /new\.jpg/);
+    let release; const k = backgroundHarness({ loadBackgroundModules: () => new Promise(r => { release = r; }) });
+    const pending = k.api.applyBackgroundName('stale.jpg'); await Promise.resolve();
+    assert.equal((await k.api.applyBoundBackground('unbound')).reason, 'no-background');
+    release([{ background_settings: k.settings }, { saveSettingsDebounced() {} }]);
+    assert.equal((await pending).reason, 'superseded'); assert.equal(k.bg.style.backgroundImage, undefined);
+});
+test('rename distinguishes a completed server rename from failed binding persistence and calls back once', async () => {
+    const h = backgroundHarness({ save() { throw new Error('persist denied'); } });
+    h.data.themeMeta.A.backgroundNames = ['old.jpg']; h.data.themeMeta.A.defaultBackgroundName = 'old.jpg';
+    h.window.fetch = async () => ({ ok: true }); let calls = 0;
+    const result = await h.api.renameBackgroundOnServer('old.jpg', 'new.jpg', () => { calls++; });
+    assert.equal(result.renamed, true); assert.equal(result.ok, false); assert.equal(result.reason, 'binding-save-failed'); assert.equal(calls, 1);
+    assert.equal(h.settings.name, '');
+    assert.deepEqual(h.data.themeMeta.A.backgroundNames, ['old.jpg']);
+    assert.equal(h.data.themeMeta.A.defaultBackgroundName, 'old.jpg');
+    assert.equal(Object.hasOwn(h.data.themeMeta.A, 'backgroundName'), false);
+});
+
+test('failed asynchronous rename persistence preserves a newer concurrent background binding and script ownership', async () => {
+    let rejectSave, entered = false;
+    const h = backgroundHarness({ save() { entered = true; return new Promise((resolve, reject) => { rejectSave = reject; }); } });
+    const meta = h.data.themeMeta.A;
+    meta.backgroundNames = ['old.jpg']; meta.defaultBackgroundName = 'old.jpg';
+    const scripts = meta.scriptBinding;
+    h.window.fetch = async () => ({ ok: true });
+    let calls = 0;
+    const pending = h.api.renameBackgroundOnServer('old.jpg', 'new.jpg', () => { calls++; });
+    for (let i = 0; i < 30 && !entered; i++) await Promise.resolve();
+    assert.equal(entered, true);
+    meta.backgroundNames = ['concurrent.jpg']; meta.defaultBackgroundName = 'concurrent.jpg'; meta.backgroundName = 'concurrent.jpg';
+    rejectSave(new Error('transaction aborted'));
+    const result = await pending;
+    assert.equal(result.reason, 'binding-save-failed'); assert.equal(result.renamed, true); assert.equal(calls, 1);
+    assert.deepEqual(meta.backgroundNames, ['concurrent.jpg']); assert.equal(meta.defaultBackgroundName, 'concurrent.jpg');
+    assert.equal(meta.backgroundName, 'concurrent.jpg'); assert.equal(meta.scriptBinding, scripts);
+    assert.equal(h.loads(), 0); assert.equal(h.saves(), 0);
 });

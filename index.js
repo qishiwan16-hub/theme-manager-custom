@@ -1,88 +1,388 @@
-// Bounded diagnostics: collect timings and error categories, never response bodies.
+// Bounded, redacted TXT diagnostics. The private storage envelope is not a user export.
 (function (global) {
     if (global.ThemeMgrDiagnostics) return;
-    var entries = [], started = new Date().toISOString();
-    function getSillyTavernVersion() {
-        try {
-            var el = global.document && (global.document.getElementById('version_display') || global.document.getElementById('version_display_welcome'));
-            var text = el && (el.textContent || el.innerText || '').trim();
-            if (text) return text.replace(/^v\s*/i, '');
-        } catch (_) {}
-        try {
-            var context = global.SillyTavern && typeof global.SillyTavern.getContext === 'function' ? global.SillyTavern.getContext() : null;
-            var version = context && (context.version || context.appVersion || context.displayVersion);
-            if (version) return String(version).replace(/^v\s*/i, '');
-        } catch (_) {}
-        return 'unknown';
-    }
+    var KEY = 'theme-manager-custom-diagnostics-v2';
+    var ERROR_PREFIX = KEY + '-error-', errorSequence = 0, archiveError = '', archiveRetryAt = 0;
+    var overflow = { count: 0, first: '', last: '', errorId: '' };
+    var runId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 9);
+    overflow.errorId = runId + '-overflow';
+    var MAX_ENTRIES = 400, MAX_CHARS = 96000, MAX_LINE = 1600;
+    var started = new Date().toISOString(), entries = [], size = 0, dropped = 0;
+    var previous = null, timer = null, dirty = false, writing = false, storageError = '', blockedEnvelope = false;
+    var sequence = 0, ended = false, rawConsole = global.console;
     function now() { return new Date().toISOString(); }
-    function record(kind, details) {
-        var time = now();
-        var failed = kind === 'request-failed' || kind === 'script-error' || (details && details.success === false);
-        entries.push({ time: time, kind: kind, success: !failed, message: '[' + time + '] ' + (details && details.action ? details.action : kind) + '：' + (failed ? '失败' : '成功'), details: details });
-        if (entries.length > 1000) {
-            var firstSuccess = entries.findIndex(function (item) { return item.success !== false; });
-            if (firstSuccess >= 0) entries.splice(firstSuccess, 1);
-            else entries.shift();
+    function stamp(iso) {
+        var date = new Date(iso);
+        if (!Number.isFinite(date.getTime())) return '时间未知';
+        function pad(n, width) { return String(n).padStart(width || 2, '0'); }
+        return pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds()) + '.' + pad(date.getMilliseconds(), 3);
+    }
+    function clean(value, limit) {
+        var text = String(value).slice(0, 8192);
+        text = text.replace(/data:[^\s"'<>)]*/gi, '[图片/内嵌数据已省略]')
+            .replace(/(?:https?:\/\/|\/)[^\s"'<>?]*\?[^\s"'<>)]*/gi, function (url) { return url.split('?')[0] + '?[参数已省略]'; })
+            .replace(/(bearer\s+)[\w.+\/-]+/gi, '$1[已隐藏]')
+            .replace(/((?:api[_-]?key|access[_-]?token|token|password|secret|authorization|cookie)\s*[=:]\s*)[^\s,;]+/gi, '$1[已隐藏]')
+            .replace(/[A-Za-z0-9+/_=-]{120,}/g, '[长数据已省略]')
+            .replace(/[\r\n\t\x00-\x1f\x7f\u2028\u2029]+/g, ' ');
+        var max = limit || 500;
+        return text.length > max ? text.slice(0, max) + '…[截断]' : text;
+    }
+    function detailText(value) {
+        var seen = [], budget = 35;
+        function visit(item, key, depth) {
+            if (/^(?:image.*|thumb.*|preview.*|fabImage|.*base64.*|.*dataurl.*|.*token.*|.*secret.*|.*password.*|.*cookie.*|authorization|headers|body|content|messages?|chat|prompt|custom_css|scripts?|data)$/i.test(key)) return '[内容已省略]';
+            if (--budget < 0) return '[数量截断]';
+            if (item == null || typeof item === 'boolean' || typeof item === 'number') return String(item);
+            if (typeof item === 'string') return clean(item);
+            if (typeof item !== 'object') return '[' + typeof item + ']';
+            if (seen.indexOf(item) !== -1) return '[循环引用]';
+            if (depth >= 3) return '[层级截断]';
+            seen.push(item);
+            function dataProperty(name) {
+                var object = item;
+                for (var i = 0; object && i < 5; i++, object = Object.getPrototypeOf(object)) {
+                    var descriptor = Object.getOwnPropertyDescriptor(object, name);
+                    if (descriptor) return Object.prototype.hasOwnProperty.call(descriptor, 'value') ? descriptor.value : undefined;
+                }
+            }
+            var message = dataProperty('message'), name = dataProperty('name');
+            if (typeof message === 'string' && typeof name === 'string') {
+                var code = dataProperty('code'), stack = dataProperty('stack');
+                return clean(name + ': ' + message + (typeof code === 'string' ? ' code=' + code : '') + (typeof stack === 'string' ? ' | ' + stack : ''), 900);
+            }
+            if (Array.isArray(item)) return '[' + item.slice(0, 8).map(function (part) { return visit(part, key, depth + 1); }).join(', ') + (item.length > 8 ? ', …' : '') + ']';
+            return Object.keys(item).slice(0, 12).map(function (name) {
+                var property = Object.getOwnPropertyDescriptor(item, name);
+                return clean(name, 60) + '=' + (property && Object.prototype.hasOwnProperty.call(property, 'value') ? visit(property.value, name, depth + 1) : '[访问器已省略]');
+            }).join('; ');
+        }
+        try { return clean(visit(value, '', 0), MAX_LINE); }
+        catch (_) { return '[详情无法安全读取]'; }
+    }
+    function line(entry) {
+        return stamp(entry.time) + ' ' + entry.level + ' ' + entry.module + ' ' + entry.message + (entry.details ? ' | ' + entry.details : '') + (entry.repeat > 1 ? ' | 重复 ' + entry.repeat + ' 次，末次 ' + stamp(entry.lastTime) : '');
+    }
+    function preserveError(entry) {
+        if (entry.success !== false) return;
+        if (!entry.errorId) entry.errorId = runId + '-' + (++errorSequence);
+        if (archiveError && Date.now() < archiveRetryAt) { entry.archived = false; return; }
+        try {
+            global.localStorage.setItem(ERROR_PREFIX + entry.errorId, JSON.stringify(entry));
+            entry.archived = true;
+            if (entry.overflowState) entry.overflowState.archivedCount = entry.overflowState.count;
+        } catch (error) { entry.archived = false; archiveError = clean(error && error.name || 'StorageUnavailable'); archiveRetryAt = Date.now() + 10000; }
+    }
+    function limitEntries() {
+        while (entries.length > MAX_ENTRIES || size > MAX_CHARS) {
+            // Never discard an error that could not be archived.
+            var index = entries.findIndex(function (entry) { return entry.success !== false || entry.archived; });
+            if (index < 0) break;
+            size -= entries.splice(index, 1)[0].length;
+            dropped++;
         }
     }
+    function errorKeys() {
+        var storage = global.localStorage, keys = [];
+        for (var i = 0; i < storage.length; i++) {
+            var key = storage.key(i);
+            if (key && key.indexOf(ERROR_PREFIX) === 0) keys.push(key);
+        }
+        return keys.sort();
+    }
+    function archivedText() {
+        var included = Object.create(null), text = [];
+        entries.concat(previous ? previous.entries : []).forEach(function (entry) { if (entry.errorId) included[entry.errorId] = true; });
+        [overflow, previous && previous.overflow].forEach(function (state) { if (state && state.count && state.errorId) included[state.errorId] = true; });
+        try {
+            errorKeys().forEach(function (key) {
+                if (included[key.slice(ERROR_PREFIX.length)]) return;
+                try {
+                    var entry = JSON.parse(global.localStorage.getItem(key));
+                    var run = validateRun({ started: entry.time, entries: [entry] });
+                    if (run && run.entries.length) text.push(line(run.entries[0]));
+                    else text.push('错误记录无法解析，已保留原存储：' + clean(key));
+                } catch (_) { text.push('错误记录无法解析，已保留原存储：' + clean(key)); }
+            });
+        } catch (error) { archiveError = clean(error && error.name || 'StorageUnavailable'); }
+        return '\n\n===== 更早保留的错误与警告 =====\n' + (text.length ? text.join('\n') : '无更早记录；上次/本次错误见对应运行段落');
+    }
+    function overflowEntry(state) {
+        if (!state || !state.count) return null;
+        var entry = { time: state.first, lastTime: state.last, level: 'E', module: '日志', success: false, errorId: state.errorId, message: '日志容量保护：新错误详情未收录', details: '未收录数量=' + state.count + '；存储不可写且内存已满；已收录错误未删除，请立即导出并处理存储空间', repeat: 1, archived: state.archivedCount === state.count };
+        Object.defineProperty(entry, 'overflowState', { value: state });
+        return entry;
+    }
+    function snapshot() { return { started: started, updated: now(), ended: ended, dropped: dropped, overflow: overflow, entries: entries }; }
+    function flush(retry) {
+        if ((!dirty && retry !== true) || writing) return;
+        writing = true;
+        try {
+            if (timer !== null) { global.clearTimeout(timer); timer = null; }
+            if (retry === true) archiveRetryAt = 0;
+            var pending = entries.concat(previous ? previous.entries : []);
+            [overflowEntry(overflow), overflowEntry(previous && previous.overflow)].forEach(function (entry) { if (entry) pending.push(entry); });
+            pending.forEach(function (entry) { if (entry.success === false && !entry.archived) preserveError(entry); });
+            if (!pending.some(function (entry) { return entry.success === false && !entry.archived; })) archiveError = '';
+            limitEntries();
+            if (previous) trimRun(previous);
+            // Never overwrite unreadable/oversized prior evidence during startup or ordinary writes.
+            if (blockedEnvelope) return;
+            global.localStorage.setItem(KEY, JSON.stringify({ format: 2, previous: previous, current: snapshot() }));
+            dirty = pending.some(function (entry) { return entry.success === false && !entry.archived; }); storageError = '';
+        } catch (error) { storageError = clean(error && error.name || 'StorageUnavailable'); }
+        finally {
+            writing = false;
+            if (dirty && timer === null && typeof global.setTimeout === 'function' && (archiveError || storageError && !blockedEnvelope)) {
+                timer = global.setTimeout(function () { timer = null; flush(); }, Math.max(2000, archiveRetryAt - Date.now(), storageError ? 10000 : 0));
+            }
+        }
+    }
+    function schedule() {
+        dirty = true;
+        if (timer === null && typeof global.setTimeout === 'function') timer = global.setTimeout(function () { timer = null; flush(); }, 2000);
+    }
+    function record(kind, details, level, moduleName) {
+        try {
+            var success = !(details && details.success === false) && !/(?:failed|error)$/.test(kind);
+            level = /^(?:I|W|E|D)$/.test(level) ? level : success ? 'I' : 'E';
+            var entry = { time: now(), kind: clean(kind, 90), level: level, module: clean(moduleName || '操作', 60), success: success && level !== 'E' && level !== 'W', message: clean(kind === 'operation' && details && details.action || kind, 230), details: details ? detailText(details) : '', repeat: 1 };
+            if (kind === 'operation') entry.message += entry.success ? '：完成' : '：失败';
+            var last = entries[entries.length - 1];
+            if (!entry.success && archiveError) {
+                last = entries.find(function (item) { return item.success === false && !item.archived && item.level === entry.level && item.module === entry.module && item.message === entry.message && item.details === entry.details; }) || last;
+            }
+            if (last && last.level === level && last.module === entry.module && last.message === entry.message && last.details === entry.details && (new Date(entry.time) - new Date(last.lastTime || last.time) < 5000 || (last.success === false && !last.archived && archiveError))) {
+                last.repeat++; last.lastTime = entry.time; preserveError(last);
+                size -= last.length; last.length = line(last).length + 100; size += last.length; limitEntries();
+            } else {
+                entry.length = line(entry).length + 100;
+                preserveError(entry); entries.push(entry); size += entry.length; limitEntries();
+                if (entry.success === false && !entry.archived && (entries.length > MAX_ENTRIES || size > MAX_CHARS)) {
+                    // Keep already captured evidence; count new details we cannot safely admit.
+                    entries.pop(); size -= entry.length;
+                    overflow.count++; if (!overflow.first) overflow.first = entry.time; overflow.last = entry.time;
+                }
+            }
+            schedule();
+        } catch (_) { /* Diagnostics must never interrupt a business operation. */ }
+    }
     function recordOperation(action, success, details) {
-        details = Object.assign({}, details || {}, { action: action, success: success !== false });
-        record('operation', details);
+        try { record('operation', Object.assign({}, details || {}, { action: action, success: success !== false })); } catch (_) {}
     }
-    function clearSuccessful(limit) {
-        var remaining = Math.max(0, Number(limit) || 0);
-        if (!remaining) return 0;
-        var before = entries.length;
-        entries = entries.filter(function (item) {
-            if (remaining <= 0 || item.success === false) return true;
-            remaining -= 1;
-            return false;
+    function begin(moduleName, action, details) {
+        var id = 'op-' + (++sequence), beginTime = Date.now(), finished = false;
+        function step(stage, extra, level) {
+            if (finished) return;
+            try { record(action + ' / ' + stage, Object.assign({}, details || {}, extra || {}, { operationId: id, ms: Date.now() - beginTime }), level || 'I', moduleName); } catch (_) {}
+        }
+        step('开始');
+        flush();
+        return {
+            step: step,
+            end: function (success, extra) {
+                if (finished) return;
+                try { step(success === false ? '失败' : '完成', Object.assign({}, extra || {}, { success: success !== false }), success === false ? 'E' : 'I'); } catch (_) {}
+                finished = true;
+                flush();
+            },
+        };
+    }
+    function trimRun(run) {
+        var chars = run.entries.reduce(function (sum, entry) { return sum + line(entry).length + 100; }, 0);
+        while (chars > MAX_CHARS || run.entries.length > MAX_ENTRIES) {
+            var index = run.entries.findIndex(function (item) { return item.success !== false || item.archived; });
+            if (index < 0) break;
+            chars -= line(run.entries.splice(index, 1)[0]).length + 100;
+            run.dropped++;
+        }
+    }
+    function validateRun(run, archive) {
+        if (!run || !Array.isArray(run.entries) || typeof run.started !== 'string') return null;
+        var saved = { started: clean(run.started, 40), updated: clean(run.updated || run.started, 40), ended: run.ended === true, dropped: Number(run.dropped) || 0, entries: [], overflow: run.overflow && { count: Math.max(0, Number(run.overflow.count) || 0), first: clean(run.overflow.first || run.started, 40), last: clean(run.overflow.last || run.started, 40), errorId: clean(run.overflow.errorId || '', 90) } }, chars = 0;
+        run.entries.forEach(function (entry) {
+            if (!entry || typeof entry.time !== 'string' || typeof entry.message !== 'string') return;
+            var copy = { errorId: clean(entry.errorId || '', 90), success: entry.success !== false && entry.level !== 'E' && entry.level !== 'W', time: clean(entry.time, 40), level: /^(?:I|W|E|D)$/.test(entry.level) ? entry.level : 'I', module: clean(entry.module || '操作', 60), message: clean(entry.message, 260), details: clean(entry.details || '', MAX_LINE), repeat: Math.max(1, Math.min(Number(entry.repeat) || 1, 999999)), lastTime: clean(entry.lastTime || entry.time, 40) };
+            if (archive && !copy.success) preserveError(copy);
+            copy.length = line(copy).length + 100;
+            chars += copy.length;
+            saved.entries.push(copy);
+            while (chars > MAX_CHARS || saved.entries.length > MAX_ENTRIES) {
+                var index = saved.entries.findIndex(function (item) { return item.success !== false || item.archived || !archive; });
+                if (index < 0) { saved.exceedsMemoryLimit = true; break; }
+                chars -= saved.entries.splice(index, 1)[0].length; saved.dropped++;
+            }
         });
-        return before - entries.length;
+        return saved;
     }
+    try {
+        var raw = global.localStorage.getItem(KEY);
+        if (raw) {
+            blockedEnvelope = true;
+            if (raw.length > 600000) storageError = '旧运行日志过大，原存储已保留，请导出后交由开发者处理';
+            else {
+                var saved = JSON.parse(raw);
+                if (saved.format === 2) {
+                    // Validate both runs: the older run may contain errors not yet individually archived.
+                    var older = validateRun(saved.previous, true), latest = validateRun(saved.current, true);
+                    previous = latest || older;
+                    if (latest && older) previous.entries = older.entries.filter(function (entry) { return entry.success === false && !entry.archived; }).concat(latest.entries);
+                    if (latest && older && older.overflow && older.overflow.count) {
+                        var oldOverflow = overflowEntry(older.overflow); preserveError(oldOverflow);
+                        if (!oldOverflow.archived) {
+                            var nextOverflow = previous.overflow || { count: 0 };
+                            previous.overflow = { count: nextOverflow.count + older.overflow.count, first: older.overflow.first, last: nextOverflow.last || older.overflow.last, errorId: nextOverflow.errorId || older.overflow.errorId };
+                        }
+                    }
+                    blockedEnvelope = !previous || Boolean(latest && latest.exceedsMemoryLimit || older && older.exceedsMemoryLimit);
+                    if (previous && (previous.entries.length > MAX_ENTRIES || previous.entries.reduce(function (total, entry) { return total + entry.length; }, 0) > MAX_CHARS)) blockedEnvelope = true;
+                    if (blockedEnvelope && previous) {
+                        previous.entries = previous.entries.slice(0, MAX_ENTRIES);
+                        var retainedChars = 0;
+                        previous.entries = previous.entries.filter(function (entry) { retainedChars += entry.length; return retainedChars <= MAX_CHARS; });
+                    }
+                }
+                if (blockedEnvelope) storageError = '旧运行日志格式无法读取，原存储已保留';
+            }
+        }
+    } catch (error) { storageError = clean(error && error.name || 'StorageUnavailable'); }
+    raw = null; saved = null; older = null; latest = null;
+    function runText(title, run) {
+        if (!run) return '===== ' + title + ' =====\n无可用记录（首次启用、日志未写入或存储已被清理）';
+        return '===== ' + title + ' =====\n开始：' + run.started + '\n状态：' + (title === '本次运行' ? '运行中' : run.ended ? '收到页面离开事件（不代表宿主正常退出）' : '上次结束状态未知；不能据此断定闪退') + '\n' +
+            (run.dropped ? '容量限制已移出运行窗口（错误仍单独保留）：' + run.dropped + ' 条\n' : '') + run.entries.map(line).join('\n') + (run.overflow && run.overflow.count ? '\n' + line(overflowEntry(run.overflow)) : '');
+    }
+    function version() {
+        try {
+            var el = global.document.getElementById('version_display') || global.document.getElementById('version_display_welcome');
+            if (el && el.textContent) return clean(el.textContent.trim(), 80);
+            var context = global.SillyTavern && global.SillyTavern.getContext();
+            return clean(context && (context.version || context.appVersion || context.displayVersion) || 'unknown', 80);
+        } catch (_) { return 'unknown'; }
+    }
+    function toText(summary) {
+        var archive = archivedText();
+        return '美化管理 TT v1.0 日志  ' + stamp(now()) + '\n请把此 TXT 和出问题时的截图一起反馈。\n时间使用设备本地时间；运行开始时间另附 ISO 时间。\n酒馆版本：' + version() + '\n' +
+            '记录范围：本扩展操作与观察到的宿主异常；不包含系统进程终止日志。\n最多保留上次和本次运行，普通运行窗口每次 400 条 / 96000 字符；错误与警告单独保留，只有清空全部日志时删除。存储不可写且内存达到上限时，新错误仅计数，无法完整收录详情；已收录错误不因此删除。普通日志写入通常延迟 2 秒，突然退出可能缺少末尾记录。\n' +
+            '日志存储：' + (storageError || archiveError ? '存在写入/读取失败（' + (storageError || archiveError) + '），部分记录可能仅在内存；请立即导出' : '本地浏览器存储') + '\n' +
+            (blockedEnvelope ? '旧存储受保护：原始日志仍在本地，因过大或无法解析，本 TXT 无法完整包含这些旧证据；普通运行日志暂不能覆盖原记录。请交开发者处理，勿先全清。\n' : '') +
+            (summary ? '导出摘要：' + detailText(summary) + '\n' : '') + '\n' + runText('上一次运行', previous) + '\n\n' + runText('本次运行', snapshot()) + archive + '\n';
+    }
+    global.ThemeMgrDiagnostics = {
+        record: record, recordOperation: recordOperation, begin: begin, flush: flush, toText: toText, formatDetails: detailText,
+        getEntries: function () { return entries.map(function (entry) { return Object.assign({}, entry); }); },
+        getSuccessCount: function () { return entries.concat(previous ? previous.entries : []).filter(function (entry) { return entry.success !== false; }).length; },
+        clearSuccessful: function (count) {
+            count = Math.max(0, Math.floor(Number(count) || 0));
+            var removed = 0;
+            function retain(entry) { if (removed >= count || entry.success === false) return true; removed++; return false; }
+            if (previous) previous.entries = previous.entries.filter(retain);
+            entries = entries.filter(retain);
+            size = entries.reduce(function (total, entry) { return total + entry.length; }, 0);
+            schedule(); flush(); return removed;
+        },
+        clearAll: function () {
+            if (typeof global.confirm !== 'function' || !global.confirm('清空全部日志（包含错误日志）？\n请优先导出 TXT 日志，交由开发者排查 bug 后再删除。\n确认后将删除所有运行记录和保留的错误日志，无法恢复。')) return { cleared: false, cancelled: true };
+            var removed = 0;
+            try {
+                errorKeys().concat([KEY]).forEach(function (key) {
+                    global.localStorage.removeItem(key); removed++;
+                });
+            } catch (error) {
+                record('清空全部日志未完成', { success: false, error: error, removed: removed, note: '已按用户确认删除部分日志，其余记录保留；请先导出再重试' }, 'E', '日志');
+                return { cleared: false, error: true, removed: removed };
+            }
+            entries = []; previous = null; size = 0; dropped = 0; archiveError = ''; archiveRetryAt = 0; storageError = ''; blockedEnvelope = false;
+            overflow = { count: 0, first: '', last: '', errorId: runId + '-overflow' };
+            record('用户确认清空全部日志（已提示先导出交开发者排查）', null, 'I', '日志'); flush();
+            return { cleared: true };
+        },
+        export: function (summary) {
+            record('导出 TXT 日志', null, 'I', '日志'); flush(true);
+            var url = global.URL.createObjectURL(new global.Blob(['\ufeff', toText(summary)], { type: 'text/plain;charset=utf-8' }));
+            var link = global.document.createElement('a'); link.href = url;
+            link.download = 'theme-manager-log-' + new Date().toISOString().replace(/[:.]/g, '-') + '.txt';
+            global.document.body.appendChild(link); link.click(); link.remove();
+            global.setTimeout(function () { global.URL.revokeObjectURL(url); }, 10000);
+        },
+    };
+    // A project-only facade: leave the host console untouched.
+    global.ThemeMgrLogger = {};
+    ['debug', 'log', 'info', 'warn', 'error'].forEach(function (method) {
+        global.ThemeMgrLogger[method] = function () {
+            var args = Array.prototype.slice.call(arguments);
+            record(typeof args[0] === 'string' ? args[0] : '项目日志', typeof args[0] === 'string' ? args.slice(1) : args, method === 'error' ? 'E' : method === 'warn' ? 'W' : method === 'debug' ? 'D' : 'I', '项目');
+            try { if (rawConsole && typeof rawConsole[method] === 'function') rawConsole[method].apply(rawConsole, args); } catch (_) {}
+        };
+    });
     var rawFetch = global.fetch;
     if (typeof rawFetch === 'function') global.fetch = function (input, options) {
         var pathname;
-        try { pathname = new URL(typeof input === 'string' ? input : input.url, global.location.href).pathname; } catch (_) {}
-        var tracked = pathname && (/^\/api\/plugins\/theme-manager(?:-custom)?\/(?:themes|backgrounds|status|data|avatars\/state|avatars\/manifest|images|images\/batch-fetch|gc)$/.test(pathname) || ['/api/settings/get', '/api/backgrounds/all', '/api/themes/save', '/api/themes/delete', '/api/backgrounds/delete', '/csrf-token'].indexOf(pathname) !== -1);
+        try { pathname = new global.URL(typeof input === 'string' ? input : input.url, global.location.href).pathname; } catch (_) {}
+        var tracked = pathname && (/^\/api\/plugins\/theme-manager(?:-custom)?\//.test(pathname) || /^\/api\/(?:themes|backgrounds)\//.test(pathname) || ['/api/settings/get', '/csrf-token'].indexOf(pathname) !== -1);
         if (!tracked) return rawFetch.apply(this, arguments);
-        var begin = performance.now();
-        return rawFetch.apply(this, arguments).then(function (response) {
+        var beginTime = Date.now(), id = 'req-' + (++sequence);
+        var method = options && options.method || input && input.method || 'GET';
+        record('请求开始', { requestId: id, endpoint: pathname, method: method }, 'I', '网络');
+        function failed(error) {
+            record('request-failed', { requestId: id, endpoint: pathname, ms: Date.now() - beginTime, error: error }, 'E', '网络');
+        }
+        var result;
+        try { result = rawFetch.apply(this, arguments); } catch (error) { failed(error); throw error; }
+        return Promise.resolve(result).then(function (response) {
             if (pathname === '/api/backgrounds/delete' && response.ok) {
                 try {
                     var deleted = JSON.parse(options && options.body || '{}');
-                    if (typeof deleted.bg === 'string' && deleted.bg) global.dispatchEvent(new CustomEvent('theme-manager-background-deleted', { detail: { name: deleted.bg } }));
+                    if (typeof deleted.bg === 'string' && deleted.bg) global.dispatchEvent(new global.CustomEvent('theme-manager-background-deleted', { detail: { name: deleted.bg } }));
                 } catch (_) {}
             }
-            record('request', { endpoint: pathname, method: options && options.method || 'GET', status: response.status, ms: Math.round(performance.now() - begin) });
+            var ms = Date.now() - beginTime;
+            record('请求结束', { requestId: id, endpoint: pathname, method: method, status: response.status, ms: ms, success: response.ok }, !response.ok ? 'E' : ms >= 3000 ? 'W' : 'I', '网络');
             return response;
-        }, function (error) {
-            record('request-failed', { endpoint: pathname, ms: Math.round(performance.now() - begin), errorType: error && error.name || 'Error' });
-            throw error;
-        });
+        }, function (error) { failed(error); throw error; });
     };
+    function isProject(text) { return /(?:extensions\/[^\s]*theme-(?:mgr|manager)[^\s]*\/index\.js|ThemeManager|美化管理)/i.test(text || ''); }
     global.addEventListener('error', function (event) {
-        if (!event.filename || !/\/extensions\/theme-mgr\/index\.js(?:$|\?)/.test(event.filename)) return;
-        record('script-error', { line: event.lineno, column: event.colno, errorType: event.error && event.error.name || 'Error' });
+        if (!event.message && !event.error) return;
+        var project = isProject(event.filename) || isProject(event.error && event.error.stack);
+        record('script-error', { source: project ? '本扩展' : '宿主/其他扩展（来源未确认）', filename: event.filename, line: event.lineno, column: event.colno, error: event.error || event.message }, 'E', project ? '扩展异常' : '宿主观察');
     });
-    global.ThemeMgrDiagnostics = {
-        record: record,
-        recordOperation: recordOperation,
-        clearSuccessful: clearSuccessful,
-        getEntries: function () { return entries.slice(); },
-        getSuccessCount: function () { return entries.filter(function (item) { return item.success !== false; }).length; },
-        export: function (summary) {
-            var version = getSillyTavernVersion();
-            summary = Object.assign({ sillyTavernVersion: version }, summary || {});
-            var report = { sillyTavernVersion: version, format: 1, build: '1.0-tt', started: started, exported: new Date().toISOString(), viewport: { width: global.innerWidth, height: global.innerHeight, pixelRatio: global.devicePixelRatio }, summary: summary, entries: entries.slice() };
-            var url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }));
-            var link = global.document.createElement('a'); link.href = url;
-            link.download = 'theme-manager-diagnostics-' + Date.now() + '.json';
-            global.document.body.appendChild(link); link.click(); link.remove();
-            global.setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
-        },
-    };
+    global.addEventListener('unhandledrejection', function (event) {
+        var project = isProject(event.reason && event.reason.stack);
+        record('promise-error', { source: project ? '本扩展' : '宿主/其他扩展（来源未确认）', error: event.reason }, 'E', project ? '扩展异常' : '宿主观察');
+    });
+    global.addEventListener('pagehide', function (event) { ended = true; record('页面离开', { persisted: Boolean(event.persisted) }, 'I', '运行'); flush(); });
+    global.addEventListener('pageshow', function (event) { if (event.persisted) { ended = false; record('页面从缓存恢复', null, 'I', '运行'); flush(); } });
+    if (global.document && typeof global.document.addEventListener === 'function') global.document.addEventListener('visibilitychange', function () {
+        record(global.document.visibilityState === 'hidden' ? '页面进入后台' : '页面回到前台', null, 'I', '运行');
+        if (global.document.visibilityState === 'hidden') flush();
+    });
+    if (global.document && typeof global.document.addEventListener === 'function') {
+        function interaction(event) {
+            try {
+                var target = event.target && (event.target.nodeType === 3 ? event.target.parentElement : event.target);
+                if (!target || typeof target.closest !== 'function') return;
+                var root = target.closest('.tm-overlay,.tm-sheet-overlay,.tm-lightbox,#tm-fab-main,#theme-manager-custom-ext-btn');
+                if (!root) return;
+                var control = target.closest('button,a,input,select,textarea,summary,label,[role="button"],[data-action],[class*="tm-card"],[class*="tm-bg-library-card"]') || target;
+                // Attribute names identify static UI actions; values/text can contain theme names and paths.
+                var safeAttributes = /^(?:data-(?:action|bg-action|avatar-action|binding-action|current-binding-action|theme-avatar-action|avatar-dialog-action|avatar-global-action|confirm|cancel|save|clear|default|done|choice|background|script|star|remove|add|bg-export-log))$/;
+                var attributes = typeof control.getAttributeNames === 'function' ? control.getAttributeNames().filter(function (name) { return safeAttributes.test(name); }).slice(0, 8) : [];
+                var action = control.getAttribute && control.getAttribute('data-action');
+                var safeActions = /^(?:apply|bind-theme|cancel|clear-bindings|editor-settings|flip-x|flip-y|import-avatar|open-avatar-manager|rename|reset|save|star)$/;
+                var id = control.id || '';
+                var staticControls = /^(?:tm-(?:dsave|dcancel|fab-main|export-diagnostics|clear-success-logs|clear-all-logs|exp-migration|imp-migration|common-background|day-night-mode|day-night-day-start|day-night-night-start)|theme-manager-custom-ext-btn)$/;
+                record(event.type === 'click' ? '点击' : '控件变更', {
+                    control: staticControls.test(id) ? id : control.tagName,
+                    attributes: attributes, uiAction: safeActions.test(action || '') ? action : '', trusted: event.isTrusted === true,
+                }, 'I', '界面');
+            } catch (_) {}
+        }
+        global.document.addEventListener('click', interaction, true);
+        global.document.addEventListener('change', interaction, true);
+    }
+    record('扩展脚本开始加载', { build: '1.0-tt', viewport: [global.innerWidth, global.innerHeight], hostABI: Boolean(global.__TAURITAVERN__), hasBackgroundPath: typeof global.__TAURITAVERN_BACKGROUND_PATH__ === 'function' }, 'I', '运行');
+    flush();
 })(window);
 
 // Theme Manager TT v1.0. The shipped modules below are the source in this branch.
@@ -326,7 +626,7 @@
             try {
                 callback(diagnostics.slice());
             } catch (err) {
-                console.warn('[ThemeManager] inventory diagnostics callback failed:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[ThemeManager] inventory diagnostics callback failed:', err);
             }
         }
 
@@ -746,7 +1046,7 @@
                     bridge.clearSettingsGetCache(reason || 'theme-manager-theme-change');
                 }
             } catch (err) {
-                console.warn('[美化管理] 清理柏宝库主题缓存失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 清理柏宝库主题缓存失败:', err);
             }
         }
 
@@ -775,7 +1075,7 @@
                 global.baibaokuHydrateTheme(schema.cloneValue(theme));
                 return true;
             } catch (err) {
-                console.warn('[美化管理] 刷新酒馆原生主题缓存失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 刷新酒馆原生主题缓存失败:', err);
                 return false;
             }
         }
@@ -803,7 +1103,7 @@
                         global.baibaokuHydrateTheme(target);
                     }
                 } catch (err) {
-                    console.warn('[美化管理] 同步移除酒馆原生主题缓存失败:', err);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 同步移除酒馆原生主题缓存失败:', err);
                 }
                 Object.keys(target).forEach(function (key) { delete target[key]; });
                 nativeEvictionSequence += 1;
@@ -862,7 +1162,7 @@
                 apiOptions.onDiagnostics = typeof options.onDiagnostics === 'function'
                     ? options.onDiagnostics
                     : function (diagnostics) {
-                        console.warn('[ThemeManager] non-blocking inventory diagnostics:', {
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[ThemeManager] non-blocking inventory diagnostics:', {
                             targetName: options.targetName || '',
                             targetNames: apiOptions.targetNames || [],
                             diagnostics: diagnostics,
@@ -917,7 +1217,7 @@
                 })
                 .catch(function (err) {
                     if (err && err.code === 'incomplete') throw err;
-                    console.warn('[美化管理] 柏宝库主题加载失败:', err);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 柏宝库主题加载失败:', err);
                     throw makeError('incomplete', '主题尚未完整加载，不能安全操作');
                 });
         }
@@ -1026,7 +1326,7 @@
                         try {
                             confirmSavedTheme(savedTheme, requestSequence);
                         } catch (err) {
-                            console.warn('[美化管理] 同步原生主题保存结果失败:', err);
+                            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 同步原生主题保存结果失败:', err);
                         }
                     }
                     return response;
@@ -1124,7 +1424,7 @@
                 })
                 .catch(function (err) {
                     if (err && err.code) throw err;
-                    console.warn('[美化管理] 主题切换预加载失败:', err);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 主题切换预加载失败:', err);
                     throw makeError('load-failed', err && err.message ? err.message : '主题加载失败', {
                         reason: 'untyped-load-error',
                         causeName: err && err.name ? err.name : '',
@@ -1263,7 +1563,7 @@
                         .then(function (result) {
                             if (result.ok) { resolve(result); return; }
                             if (Date.now() - started >= timeout) {
-                                console.warn('[ThemeManager] current theme state failed', {
+                                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[ThemeManager] current theme state failed', {
                                     requestedTheme: themeName,
                                     currentTheme: result.currentTheme,
                                     requestId: requestId,
@@ -1309,7 +1609,7 @@
 
         function waitForThemeVisuals(themeName, expectedTheme, requestId) {
             var attempt = 0;
-            console.info('[ThemeManager] visual verification pending', {
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).info('[ThemeManager] visual verification pending', {
                 requestedTheme: themeName,
                 maxAttempts: visualMaxAttempts,
             });
@@ -1332,7 +1632,7 @@
                 }).then(function (result) {
                     result.attempt = attempt;
                     if (result.ok) {
-                        console.info('[ThemeManager] visual verification passed', {
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).info('[ThemeManager] visual verification passed', {
                             requestedTheme: themeName,
                             attempt: attempt,
                             result: true,
@@ -1340,7 +1640,7 @@
                         return result;
                     }
                     if (attempt >= visualMaxAttempts) {
-                        console.warn('[ThemeManager] visual verification failed', {
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[ThemeManager] visual verification failed', {
                             requestedTheme: themeName,
                             attempt: attempt,
                             result: false,
@@ -1348,7 +1648,7 @@
                         });
                         return result;
                     }
-                    console.info('[ThemeManager] visual verification retry', {
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).info('[ThemeManager] visual verification retry', {
                         requestedTheme: themeName,
                         attempt: attempt,
                         nextAttempt: attempt + 1,
@@ -1417,7 +1717,7 @@
             var requestId = beginApply();
             var previousTheme = null;
             activeApplyCount += 1;
-            console.info('[ThemeManager] apply requested', {
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).info('[ThemeManager] apply requested', {
                 requestedTheme: themeName,
                 requestId: requestId,
             });
@@ -1429,7 +1729,7 @@
                     });
                 }).then(function (applyResult) {
                     if (!isApplyCurrent(requestId)) throw makeError('superseded', '主题切换已被更新请求取代');
-                    console.info('[ThemeManager] ST theme apply completed', {
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).info('[ThemeManager] ST theme apply completed', {
                         requestedTheme: themeName,
                         requestId: requestId,
                         path: path,
@@ -1438,11 +1738,11 @@
                         // 原生控件已经完成切换；不要让完整状态轮询阻塞用户继续操作。
                         // 后台仍保留一次轻量确认，失败只记录日志，不触发慢速回滚。
                         Promise.resolve().then(function () { return waitForThemeState(themeName, prepared.theme, requestId, 900); })
-                            .catch(function (error) { console.debug('[ThemeManager] fast native state check:', error); });
+                            .catch(function (error) { (typeof window !== 'undefined' && window.ThemeMgrLogger || console).debug('[ThemeManager] fast native state check:', error); });
                         return { requestId: requestId, theme: prepared.theme, applyResult: applyResult, fallbackUsed: false, stateVerification: { ok: true, currentTheme: themeName, mismatches: [] } };
                     }
                     return waitForThemeState(themeName, prepared.theme, requestId).then(function (stateVerification) {
-                        console.info('[ThemeManager] current theme state confirmed', {
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).info('[ThemeManager] current theme state confirmed', {
                             requestedTheme: themeName,
                             currentTheme: stateVerification.currentTheme,
                             requestId: requestId,
@@ -2448,7 +2748,7 @@
                     .then(function () { return bridge.ensureThemeLoaded(oldName); })
                     .then(function (loaded) { return { theme: loaded, nativeRef: loaded }; })
                     .catch(function (err) {
-                        console.warn('[美化管理] 柏宝库原生主题缓存预加载失败:', err);
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 柏宝库原生主题缓存预加载失败:', err);
                         return { theme: null, nativeRef: null };
                     });
             } else {
@@ -6302,7 +6602,7 @@
                 protection.backup = { status: 'error', savedAt: null, errorName: errorName(error) || 'Error' };
                 // Throttle failures too, avoiding repeated large writes on a full device.
                 backupCheckedAt = nowFn();
-                console.warn('[美化管理] 自动恢复点未更新，主数据仍将单独保存:', error);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 自动恢复点未更新，主数据仍将单独保存:', error);
             });
         }
 
@@ -6657,7 +6957,7 @@
                 localStorage.removeItem(LS_KEY);
                 legacyMigrationPending = false;
             } catch (error) {
-                console.warn('[美化管理] 旧版设置已写入新存储，但旧数据源暂时无法删除:', error);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 旧版设置已写入新存储，但旧数据源暂时无法删除:', error);
             }
         }
 
@@ -6974,7 +7274,11 @@
         function queueLocalPersist() {
             var dataSnapshot = cloneValue(dataCache);
             var syncSnapshot = cloneValue(syncState);
-            var sequence = ++writeSequence;
+            var sequence = ++writeSequence, persistStarted = Date.now();
+            function logPersist(success, stage, error) {
+                try { if (global.ThemeMgrDiagnostics && typeof global.ThemeMgrDiagnostics.recordOperation === 'function') global.ThemeMgrDiagnostics.recordOperation('本地持久化 / ' + stage, success, { write: sequence, ms: Date.now() - persistStarted, backend: tauriTavernLocalOnly ? 'local-only' : 'managed', error: error }); } catch (_) {}
+            }
+            logPersist(true, '排队');
             protection.pendingWrites += 1;
             protection.unsavedChanges = true;
             var write = localWriteTail.catch(function () { return false; }).then(function () {
@@ -6982,17 +7286,19 @@
             }).then(function (result) {
                 protection.pendingWrites -= 1;
                 protection.lastSavedAt = nowFn();
+                logPersist(true, '事务完成');
                 if (sequence === writeSequence) { protection.unsavedChanges = false; protection.lastErrorCode = null; }
                 return result;
             }).catch(function (error) {
                 protection.pendingWrites -= 1;
+                logPersist(false, '写入失败', error);
                 if (sequence === writeSequence) protection.lastErrorCode = normalizeStorageError(error, 'UNKNOWN_LOCAL_PERSIST_FAILURE').code;
                 throw normalizeStorageError(error, 'UNKNOWN_LOCAL_PERSIST_FAILURE', { stage: 'persist' });
             });
             localWriteTail = write;
             lastLocalWrite = write;
             write.catch(function (err) {
-                console.warn('[美化管理] 本地设置保存失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 本地设置保存失败:', err);
             });
             return write;
         }
@@ -7236,7 +7542,7 @@
                     serverDirty = true;
                     syncState.pendingServerSync = true;
                     queueLocalPersist();
-                    console.warn('[美化管理] 后端设置同步失败，将保留本地数据并重试:', err);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 后端设置同步失败，将保留本地数据并重试:', err);
                 })
                 .then(function () {
                     serverPutInFlight = false;
@@ -7367,7 +7673,7 @@
             var idx = 0;
             function next() {
                 if (idx >= refs.length) {
-                    try { console.log('[美化管理] 已迁移图片到后端:', refs.length); } catch (e) {}
+                    try { (typeof window !== 'undefined' && window.ThemeMgrLogger || console).log('[美化管理] 已迁移图片到后端:', refs.length); } catch (e) {}
                     if (cb) cb(true);
                     return;
                 }
@@ -7397,6 +7703,7 @@
         function finishStorageInit() {
             if (storageReady) return;
             storageReady = true;
+            try { if (global.ThemeMgrDiagnostics && typeof global.ThemeMgrDiagnostics.recordOperation === 'function') global.ThemeMgrDiagnostics.recordOperation('存储初始化就绪', localWritesAuthorized && !protection.lastErrorCode, { stage: 'ready', writesAuthorized: localWritesAuthorized, state: lastLocalReadSummary.status, errorCode: protection.lastErrorCode, note: '可读取不代表后续修改已落盘' }); } catch (_) {}
             readyResolve(dataCache);
             drainInitCallbacks();
             if (serverMode && canWriteServerData() && syncState.pendingServerSync) {
@@ -7464,7 +7771,7 @@
                                 stage: 'initialization',
                             });
                         }
-                        console.warn('[美化管理] 后端状态读取失败，本次会话禁止自动迁移或写入:', statusResult.error);
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 后端状态读取失败，本次会话禁止自动迁移或写入:', statusResult.error);
                         finishStorageInit();
                         return;
                     }
@@ -7483,7 +7790,7 @@
                                     stage: 'initialization',
                                 });
                             }
-                            console.warn('[美化管理] 后端设置读取失败，本次会话保留本地数据且禁止覆盖后端:', result.error);
+                            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 后端设置读取失败，本次会话保留本地数据且禁止覆盖后端:', result.error);
                             finishStorageInit();
                             return;
                         }
@@ -7491,7 +7798,7 @@
                         if (result.status === 'present') {
                             if (local.status === 'error') {
                                 serverWritesAuthorized = false;
-                                console.warn('[美化管理] 本地设置读取状态不明，已禁止自动覆盖本地或后端存储。');
+                                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 本地设置读取状态不明，已禁止自动覆盖本地或后端存储。');
                                 finishStorageInit();
                                 return;
                             }
@@ -7515,7 +7822,7 @@
                         if (local.status === 'error') {
                             legacyMigrationPending = false;
                             serverWritesAuthorized = false;
-                            console.warn('[美化管理] 本地设置读取状态不明，已禁止自动初始化空的后端存储。');
+                            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 本地设置读取状态不明，已禁止自动初始化空的后端存储。');
                             finishStorageInit();
                             return;
                         }
@@ -7525,7 +7832,7 @@
                     });
                 });
             }).catch(function (err) {
-                console.warn('[美化管理] 存储初始化失败，使用安全默认设置:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 存储初始化失败，使用安全默认设置:', err);
                 legacyMigrationPending = false;
                 lastLocalReadSummary = {
                     status: 'error',
@@ -13048,7 +13355,7 @@
                         }).catch(function (error) {
                             if (!nativeReadWarningKeys.has(nativeReadWarningKey)) {
                                 nativeReadWarningKeys.add(nativeReadWarningKey);
-                                if (win.console && typeof win.console.warn === 'function') win.console.warn('[Theme Manager][Avatar] 原头像调整暂时无法读取，已保留原头像显示', error);
+                                if (win.console && typeof win.console.warn === 'function') (win.ThemeMgrLogger || win.console).warn('[Theme Manager][Avatar] 原头像调整暂时无法读取，已保留原头像显示', error);
                             }
                             return resolveHostSourcePlan(target, null);
                         });
@@ -16075,7 +16382,7 @@
         return normalize(target);
     }
     function log(action, ok, details) {
-        if (global.ThemeMgrDiagnostics) global.ThemeMgrDiagnostics.recordOperation(action, ok, details);
+        try { if (global.ThemeMgrDiagnostics && typeof global.ThemeMgrDiagnostics.recordOperation === 'function') global.ThemeMgrDiagnostics.recordOperation(action, ok, details); } catch (_) {}
     }
     ns.themeAssets = { names: names, normalize: normalize, merge: merge };
     ns.createThemeAssets = function (opts) {
@@ -16141,7 +16448,7 @@
         }
         function sync(themeName, isCurrent) {
             var task = queue.catch(function () {}).then(async function () {
-                if (isCurrent && !isCurrent()) return;
+                if (isCurrent && !isCurrent()) return { ok: false, reason: 'superseded' };
                 var meta = normalize(Object.assign({}, opts.load().themeMeta[themeName] || {})), binding = meta.scriptBinding;
                 if ((!binding || !binding.scripts.length) && !owned.size && !active.size) return { ok: true };
                 var api = helper();
@@ -16184,7 +16491,7 @@
                     });
                     return copy;
                 }, { type: 'global' });
-                if (!nextOwned) return;
+                if (!nextOwned) return { ok: false, reason: 'superseded' };
                 // The public API confirms enabled values, not iframe initialization.
                 var actual = index(await api.getScriptTrees({ type: 'global' }));
                 owned = nextOwned; overrides = nextOverrides; active = desired; observed = new Map();
@@ -16369,9 +16676,70 @@
         var setControlValue = opts.setControlValue;
         var themeRuntime = opts.themeRuntime;
         var imageLoaderApi = opts.imageLoader || ns.imageLoader;
-        var loadBoundBackgroundModules = typeof opts.loadBackgroundModules === 'function'
-            ? opts.loadBackgroundModules
-            : function () { return Promise.all([import('/scripts/backgrounds.js'), import('/script.js')]); };
+        var backgroundModulesPromise = null, backgroundApplySequence = 0, pendingBackgroundSave = false;
+        function backgroundLog(action, success, details) {
+            try { if (global.ThemeMgrDiagnostics && typeof global.ThemeMgrDiagnostics.recordOperation === 'function') global.ThemeMgrDiagnostics.recordOperation(action, success, details); } catch (_) {}
+        }
+        function loadBoundBackgroundModules() {
+            var context = null;
+            try { context = global.SillyTavern && global.SillyTavern.getContext(); } catch (_) {}
+            if (typeof opts.loadBackgroundModules !== 'function' && context && context.background_settings && typeof context.saveSettingsDebounced === 'function') {
+                return Promise.resolve([context, { saveSettingsDebounced: function () { return context.saveSettingsDebounced(); } }]);
+            }
+            if (!backgroundModulesPromise) {
+                backgroundModulesPromise = Promise.resolve().then(function () {
+                    if (typeof opts.loadBackgroundModules === 'function') return opts.loadBackgroundModules();
+                    var saver = context && typeof context.saveSettingsDebounced === 'function'
+                        ? Promise.resolve({ saveSettingsDebounced: function () { return context.saveSettingsDebounced(); } })
+                        : import('/script.js');
+                    return Promise.all([import('/scripts/backgrounds.js'), saver]);
+                }).catch(function (error) {
+                    backgroundLog('宿主背景模块加载失败；本次运行缓存失败，刷新可重试', false, { error: error });
+                    throw error;
+                });
+            }
+            return backgroundModulesPromise;
+        }
+        function applyBackgroundName(backgroundName, isCurrent) {
+            var request = ++backgroundApplySequence, beginTime = Date.now();
+            var url = getBackgroundCssUrl(backgroundName);
+            function current() { return request === backgroundApplySequence && (!isCurrent || isCurrent()); }
+            backgroundLog('开始应用背景', true, { background: backgroundName, request: request, stage: 'begin' });
+            var work = loadBoundBackgroundModules().then(function (mods) {
+                if (!current()) return { ok: false, reason: 'superseded' };
+                var settings = mods[0] && mods[0].background_settings;
+                var saver = mods[1] && mods[1].saveSettingsDebounced;
+                var bg = global.document.getElementById('bg1');
+                if (!bg) throw new Error('BACKGROUND_ELEMENT_MISSING');
+                if (!settings || typeof saver !== 'function') throw new Error('HOST_BACKGROUND_API_UNAVAILABLE');
+                if (!pendingBackgroundSave && settings.name === backgroundName && settings.url === url && bg.style.backgroundImage === url) {
+                    return { ok: true, reason: 'unchanged', hostSave: 'not-needed' };
+                }
+                pendingBackgroundSave = true;
+                settings.name = backgroundName; settings.url = url;
+                if (bg.style.backgroundImage !== url) bg.style.backgroundImage = url;
+                if (typeof setControlValue === 'function') setControlValue('#background_fitting', settings.fitting || '');
+                return Promise.resolve(saver.call(mods[1])).then(function () {
+                    if (current()) pendingBackgroundSave = false;
+                    return current() ? { ok: true, hostSave: 'scheduled-not-confirmed' } : { ok: false, reason: 'superseded' };
+                });
+            }).catch(function (error) {
+                if (!current()) return { ok: false, reason: 'superseded' };
+                try {
+                    var bg = global.document.getElementById('bg1');
+                    if (!bg) return { ok: false, reason: 'background-element-missing', error: error };
+                    if (bg.style.backgroundImage !== url) bg.style.backgroundImage = url;
+                    return { ok: true, reason: 'visual-only', hostSave: 'not-confirmed', error: error };
+                } catch (visualError) { return { ok: false, reason: 'visual-apply-failed', error: visualError }; }
+            });
+            return work.then(function (result) {
+                backgroundLog(result.reason === 'visual-only' ? '背景仅视觉降级应用；宿主设置未确认保存' : '背景应用结果', result.ok && result.reason !== 'visual-only', {
+                    background: backgroundName, request: request, ms: Date.now() - beginTime,
+                    reason: result.reason || 'applied', hostSave: result.hostSave || 'not-requested', error: result.error,
+                });
+                return result;
+            });
+        }
         var backgroundListCache = null;
         var backgroundThumbnailCache = new Map();
         var BACKGROUND_THUMBNAIL_CACHE_LIMIT = 64;
@@ -16391,14 +16759,14 @@
             if (data.commonBackgroundName === name) { data.commonBackgroundName = ''; changed = true; }
             backgroundListCache = null; backgroundThumbnailCache.delete(name);
             if (changed) Promise.resolve(save(data)).then(function () {
-                if (global.ThemeMgrDiagnostics) global.ThemeMgrDiagnostics.recordOperation('删除背景后更新美化绑定', true, { background: name });
+                backgroundLog('删除背景后更新美化绑定', true, { background: name });
             }).catch(function (error) { toast('背景已删除，绑定更新保存失败：' + error.message, true); });
         });
 
         function getBackgroundPath(backgroundName) {
             if (typeof global.__TAURITAVERN_BACKGROUND_PATH__ === 'function') {
                 try { return global.__TAURITAVERN_BACKGROUND_PATH__(backgroundName); }
-                catch (error) { console.warn('[美化管理] TauriTavern 背景路径转换失败:', error); }
+                catch (error) { (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] TauriTavern 背景路径转换失败:', error); }
             }
             return 'backgrounds/' + encodeURIComponent(backgroundName);
         }
@@ -16484,7 +16852,7 @@
                     }).filter(Boolean).sort(function (a, b) { return a.localeCompare(b); });
                     return backgroundListCache;
                 }).catch(function (error) {
-                    console.warn('[美化管理] 读取背景列表失败:', error);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 读取背景列表失败:', error);
                     return backgroundListCache || nativeNames;
                 }).then(function (names) {
                     backgroundListRequest = null;
@@ -16506,57 +16874,78 @@
 
         function syncRenamedBackground(oldName, newName, cb) {
             var data = load();
-            var changed = false;
+            var changed = false, bindingChanges = [];
+            function rememberChange(target, key, next) {
+                bindingChanges.push({ target: target, key: key, had: Object.prototype.hasOwnProperty.call(target, key), previous: target[key], next: next });
+                target[key] = next;
+            }
             if (data.commonBackgroundName === oldName) {
-                data.commonBackgroundName = newName;
+                rememberChange(data, 'commonBackgroundName', newName);
                 changed = true;
             }
             Object.keys(data.themeMeta || {}).forEach(function (themeName) {
                 var meta = data.themeMeta[themeName];
                 if (meta && ns.themeAssets.names(meta).indexOf(oldName) !== -1) {
-                    ns.themeAssets.normalize(meta);
-                    meta.backgroundNames = meta.backgroundNames.map(function (name) { return name === oldName ? newName : name; });
-                    if (meta.defaultBackgroundName === oldName) meta.defaultBackgroundName = newName;
-                    ns.themeAssets.normalize(meta);
+                    var normalized = ns.themeAssets.normalize(Object.assign({}, meta));
+                    normalized.backgroundNames = normalized.backgroundNames.map(function (name) { return name === oldName ? newName : name; });
+                    if (normalized.defaultBackgroundName === oldName) normalized.defaultBackgroundName = newName;
+                    ns.themeAssets.normalize(normalized);
+                    ['backgroundNames', 'defaultBackgroundName', 'backgroundName'].forEach(function (key) { rememberChange(meta, key, normalized[key]); });
                     changed = true;
                 }
             });
-            if (changed) save(data);
-            Promise.all([import('/scripts/backgrounds.js'), import('/script.js')])
+            var beginTime = Date.now(), bindingsSaved = !changed, request = backgroundApplySequence;
+            return Promise.resolve().then(function () { return changed ? save(data) : null; }).then(function () {
+                bindingsSaved = true;
+                return loadBoundBackgroundModules();
+            })
                 .then(function (mods) {
-                    var bgMod = mods[0];
-                    var scriptMod = mods[1];
-                    if (bgMod.background_settings && bgMod.background_settings.name === oldName) {
-                        var url = getBackgroundCssUrl(newName);
-                        bgMod.background_settings.name = newName;
-                        bgMod.background_settings.url = url;
-                        var bg = global.document.getElementById('bg1');
-                        if (bg) bg.style.backgroundImage = url;
-                        if (scriptMod && typeof scriptMod.saveSettingsDebounced === 'function') scriptMod.saveSettingsDebounced();
+                    if (request !== backgroundApplySequence) return { ok: true, reason: 'host-superseded' };
+                    if (mods[0] && mods[0].background_settings && mods[0].background_settings.name === oldName) return applyBackgroundName(newName);
+                    return { ok: true, reason: 'not-current' };
+                }).catch(function (error) {
+                    if (!bindingsSaved) bindingChanges.forEach(function (change) {
+                        if (change.target[change.key] !== change.next) return;
+                        if (change.had) change.target[change.key] = change.previous;
+                        else delete change.target[change.key];
+                    });
+                    if (bindingsSaved && request === backgroundApplySequence) {
+                        try {
+                            var bg = global.document.getElementById('bg1');
+                            if (bg && bg.style.backgroundImage === getBackgroundCssUrl(oldName)) bg.style.backgroundImage = getBackgroundCssUrl(newName);
+                        } catch (_) {}
                     }
-                    if (cb) cb(true);
-                })
-                .catch(function () { if (cb) cb(changed); });
+                    backgroundLog('背景改名后的绑定/宿主同步未完整完成', false, { error: error, ms: Date.now() - beginTime });
+                    return { ok: false, reason: bindingsSaved ? 'sync-incomplete' : 'binding-save-failed', bindingsSaved: bindingsSaved };
+                }).then(function (result) {
+                    backgroundLog('背景改名同步结果', result.ok && result.reason !== 'visual-only' && result.reason !== 'sync-incomplete', { ms: Date.now() - beginTime, reason: result.reason || 'applied' });
+                    if (cb) cb(result.ok, result.reason);
+                    return result;
+                });
         }
 
         function renameBackgroundOnServer(oldName, newName, cb) {
-            getPostHeaders()
+            var renamed = false;
+            return Promise.resolve().then(getPostHeaders)
                 .then(function (headers) {
                     return global.fetch('/api/backgrounds/rename', {
-                        method: 'POST',
-                        headers: headers,
-                        body: JSON.stringify({ old_bg: oldName, new_bg: newName }),
-                        cache: 'no-cache',
+                        method: 'POST', headers: headers,
+                        body: JSON.stringify({ old_bg: oldName, new_bg: newName }), cache: 'no-cache',
                     });
-                })
-                .then(function (response) {
+                }).then(function (response) {
                     if (!response || !response.ok) throw new Error('rename background ' + (response ? response.status : 'failed'));
+                    renamed = true;
                     backgroundListCache = null;
-                    syncRenamedBackground(oldName, newName, function () { if (cb) cb(true); });
-                })
-                .catch(function (err) {
-                    console.warn('[美化管理] 重命名背景失败:', err);
-                    if (cb) cb(false);
+                    return Promise.resolve().then(function () { return syncRenamedBackground(oldName, newName); }).then(function (result) {
+                        result.renamed = true;
+                        return result;
+                    });
+                }).catch(function (err) {
+                    backgroundLog('背景改名请求或后续同步失败', false, { error: err });
+                    return { ok: false, reason: renamed ? 'sync-incomplete' : 'rename-failed', renamed: renamed };
+                }).then(function (result) {
+                    if (cb) cb(result.ok, result.reason, result.renamed === true);
+                    return result;
                 });
         }
 
@@ -16666,8 +17055,10 @@
                         var newName = normalizeBackgroundRename(oldName, raw);
                         if (!newName || newName === oldName) return;
                         if (backgroundsCache.indexOf(newName) !== -1) { toast('已有同名背景', true); return; }
-                        renameBackgroundOnServer(oldName, newName, function (ok) {
-                            if (!ok) { toast('背景改名失败', true); return; }
+                        renameBackgroundOnServer(oldName, newName, function (ok, reason, renamed) {
+                            if (!renamed) { toast('背景改名失败', true); return; }
+                            if (reason === 'visual-only') toast('背景文件与绑定已改名；宿主设置未确认保存，请导出日志', true);
+                            else if (!ok) toast('背景文件已改名；' + (reason === 'binding-save-failed' ? '绑定未能保存，请重试保存或导出日志' : '后续同步未完成，请导出日志'), true);
                             if (selectedName === oldName) {
                                 selectedName = newName;
                                 if (onPick) onPick(newName);
@@ -16676,7 +17067,7 @@
                                 backgroundsCache = fresh;
                                 renderBackgrounds();
                                 renderGrid();
-                                toast('已重命名背景');
+                                if (ok && reason !== 'visual-only') toast('已重命名背景');
                             }, true);
                         });
                     });
@@ -16712,37 +17103,12 @@
             var normalized = ns.themeAssets.normalize(Object.assign({}, meta || {}));
             var backgroundName = selectedBackground && normalized.backgroundNames.indexOf(selectedBackground) !== -1
                 ? selectedBackground : normalized.defaultBackgroundName || (typeof data.commonBackgroundName === 'string' ? data.commonBackgroundName : '');
-            if (!backgroundName) { if (cb) cb(true); return; }
+            if (!backgroundName) { backgroundApplySequence++; if (cb) cb(true); return Promise.resolve({ ok: true, reason: 'no-background' }); }
 
-            var url = getBackgroundCssUrl(backgroundName);
-            loadBoundBackgroundModules()
-                .then(function (mods) {
-                    if (isCurrent && !isCurrent()) { if (cb) cb(false, 'superseded'); return; }
-                    var bgMod = mods[0];
-                    var scriptMod = mods[1];
-                    var currentBg = global.document.getElementById('bg1');
-                    if (bgMod.background_settings && bgMod.background_settings.name === backgroundName &&
-                        bgMod.background_settings.url === url && currentBg && currentBg.style.backgroundImage === url) {
-                        if (cb) cb(true);
-                        return;
-                    }
-                    if (bgMod.background_settings) {
-                        bgMod.background_settings.name = backgroundName;
-                        bgMod.background_settings.url = url;
-                    }
-                    var bg = global.document.getElementById('bg1');
-                    if (bg) bg.style.backgroundImage = url;
-                    setControlValue('#background_fitting', bgMod.background_settings && bgMod.background_settings.fitting ? bgMod.background_settings.fitting : '');
-                    if (scriptMod && typeof scriptMod.saveSettingsDebounced === 'function') scriptMod.saveSettingsDebounced();
-                    if (cb) cb(true);
-                })
-                .catch(function (err) {
-                    if (isCurrent && !isCurrent()) { if (cb) cb(false, 'superseded'); return; }
-                    console.warn('[美化管理] 应用绑定背景失败:', err);
-                    var bg = global.document.getElementById('bg1');
-                    if (bg) bg.style.backgroundImage = url;
-                    if (cb) cb(true);
-                });
+            return applyBackgroundName(backgroundName, isCurrent).then(function (result) {
+                if (cb) cb(result.ok, result.reason);
+                return result;
+            });
         }
 
         function finishApplyTheme(themeName, cb, ok, requestId, selectedBackground) {
@@ -16764,6 +17130,7 @@
             renameBackgroundOnServer: renameBackgroundOnServer,
             buildBackgroundBindHtml: buildBackgroundBindHtml,
             openBackgroundPickerSheet: openBackgroundPickerSheet,
+            applyBackgroundName: applyBackgroundName,
             applyBoundBackground: applyBoundBackground,
             finishApplyTheme: finishApplyTheme,
         };
@@ -17123,7 +17490,7 @@
                 syncFabVisibility();
                 setIntervalFn(function () { syncFabVisibility(); }, 3000);
             }).catch(function (err) {
-                try { console.warn('[美化管理] 悬浮球等待存储初始化失败:', err); } catch (e) {}
+                try { (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 悬浮球等待存储初始化失败:', err); } catch (e) {}
             });
         }
 
@@ -17249,7 +17616,7 @@
             return '保存失败，草稿已保留\n错误码：' + this.getErrorCode(error);
         },
         formatDiagnostic: function (diagnostic) {
-            return JSON.stringify(diagnostic || {}, null, 2);
+            return global.ThemeMgrDiagnostics ? global.ThemeMgrDiagnostics.toText({ saveFailure: diagnostic || {} }) : '保存失败诊断\n' + Object.keys(diagnostic || {}).map(function (key) { return key + ': ' + String(diagnostic[key]); }).join('\n');
         },
     };
 
@@ -17513,7 +17880,7 @@
                     if (!modules.createUiEvents) missing.push('ui-events.js');
                     supportErrorText = missing.length ? ('模块未注册：' + missing.join('、')) : '支持模块初始化失败';
                 }
-                console.error('[美化管理] 支持模块初始化失败:', supportErrorText);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).error('[美化管理] 支持模块初始化失败:', supportErrorText);
                 updateBtn();
                 return;
             }
@@ -17626,7 +17993,7 @@
             var previousAvatarRuntime = global.ThemeMgrAvatarEditor;
             if (previousAvatarRuntime && previousAvatarRuntime !== avatarRuntime && typeof previousAvatarRuntime.stop === 'function') {
                 try { previousAvatarRuntime.stop(); }
-                catch (error) { console.warn('[头像管理] 旧 runtime 清理失败，将继续重建:', error); }
+                catch (error) { (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[头像管理] 旧 runtime 清理失败，将继续重建:', error); }
             }
             var localAvatarStore = avatarRecoveryBootstrap.databaseName
                 ? modules.createAvatarStore({ dbName: avatarRecoveryBootstrap.databaseName })
@@ -17710,7 +18077,7 @@
                     });
                 },
                 onError: function (error) {
-                    console.warn('[头像管理] runtime 失败:', error);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[头像管理] runtime 失败:', error);
                     toast(error && error.message ? error.message : '头像运行时失败', true);
                 },
             });
@@ -17783,7 +18150,7 @@
         invalidateLibraryView();
         var write = storageApi.save(d);
         Promise.resolve(write).catch(function (error) {
-            console.warn('[美化管理] 设置尚未写入磁盘:', error);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 设置尚未写入磁盘:', error);
             toast('保存失败，当前改动尚未写入磁盘；请重试，或先导出标注备份', true);
         });
         return write;
@@ -17869,14 +18236,14 @@
             ? metadataApi.inspectCategories(d.categories)
             : { reservedNames: [] };
         if (pairNormalizationDiagnostics.length || seriesNormalizationDiagnostics.length || bindingNormalizationDiagnostics.length) {
-            console.warn('[美化管理] 关系数据规范化将拒绝无效或冲突记录:', {
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 关系数据规范化将拒绝无效或冲突记录:', {
                 pairs: pairNormalizationDiagnostics,
                 series: seriesNormalizationDiagnostics,
                 bindings: bindingNormalizationDiagnostics,
             });
         }
         if (categoryDiagnostics.reservedNames.length > 0) {
-            console.warn('[美化管理] 检测到与内部控制值同名的旧分类，已保留原数据但禁止新建或改名为这些名称:', categoryDiagnostics.reservedNames);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 检测到与内部控制值同名的旧分类，已保留原数据但禁止新建或改名为这些名称:', categoryDiagnostics.reservedNames);
         }
         if (pairsApi) pairsApi.ensureState(d);
         else if (!d.dayNight || typeof d.dayNight !== 'object') d.dayNight = { version: 1, pairs: {} };
@@ -17996,10 +18363,24 @@
         };
     }
 
+    function beginDiagnostic(moduleName, action, details) {
+        var trace = null;
+        try { if (global.ThemeMgrDiagnostics && typeof global.ThemeMgrDiagnostics.begin === 'function') trace = global.ThemeMgrDiagnostics.begin(moduleName, action, details); } catch (_) {}
+        return {
+            step: function (stage, extra, level) { try { if (trace && typeof trace.step === 'function') trace.step(stage, extra, level); } catch (_) {} },
+            end: function (ok, extra) { try { if (trace && typeof trace.end === 'function') trace.end(ok, extra); } catch (_) {} },
+        };
+    }
+
     function persistDayNightPreference(next, reason, deferReconcile) {
-        var d = load();
-        d.dayNightPreference = pairsApi.normalizeDayNightPreference(next);
-        var result = save(d);
+        var trace = beginDiagnostic('日夜', '保存切换偏好', { reason: reason || 'preference' });
+        var result;
+        try {
+            var d = load();
+            d.dayNightPreference = pairsApi.normalizeDayNightPreference(next);
+            result = save(d);
+        } catch (error) { trace.end(false, { stage: 'persist', error: error }); throw error; }
+        Promise.resolve(result).then(function () { trace.end(true, { stage: 'durable', note: '偏好已落盘；宿主应用另行记录' }); }, function (error) { trace.end(false, { stage: 'persist', error: error }); });
         var changed = !deferReconcile && colorSchemeWatcher
             ? colorSchemeWatcher.check(reason || 'preference')
             : false;
@@ -18284,9 +18665,9 @@
                 if (item && item.code === 'inventory-name-duplicate' && typeof item.name === 'string') conflictCounts[item.name] = item.count;
             });
             setThemeList(list, reliable, { conflictCounts: conflictCounts });
-            console.log('[美化管理] 主题列表获取成功:', method, stThemeList.length + '个');
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).log('[美化管理] 主题列表获取成功:', method, stThemeList.length + '个');
             if (themeNameConflicts.size > 0) {
-                console.warn('[美化管理] SillyTavern 主题库存存在同名歧义，编辑和删除已禁用:', Array.from(themeNameConflicts));
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] SillyTavern 主题库存存在同名歧义，编辑和删除已禁用:', Array.from(themeNameConflicts));
                 toast('酒馆主题库存中，以下每个名称都各出现多份：' + formatThemeNameConflicts() + '；可以切换，编辑和删除已禁用', true);
             }
             if (cb) cb(stThemeList.slice());
@@ -18320,7 +18701,7 @@
             var names = [];
             try { names = readExactThemeControl(); } catch (_) {}
             if (names.length > 0) {
-                console.warn('[美化管理] 权威主题库存读取失败，改用精确 #themes 控件:', error);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 权威主题库存读取失败，改用精确 #themes 控件:', error);
                 done(names, '#themes fallback', false);
                 return;
             }
@@ -18332,7 +18713,7 @@
             found = true;
             var message = '主题列表读取失败，请确认 SillyTavern 已完成加载后重试';
             setThemeList(stThemeList.slice(), false, { error: message });
-            console.warn('[美化管理] ' + message + ':', error);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] ' + message + ':', error);
             if (cb) cb(stThemeList.slice());
         }
 
@@ -18362,7 +18743,7 @@
             finishWithInventory(themes, '/api/settings/get + #themes');
         }).catch(function (error) {
             if (!nativeNames.length) fallbackToExactControl(error);
-            else console.warn('[美化管理] 完整主题库存读取失败，保留原生名称列表:', error);
+            else (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 完整主题库存读取失败，保留原生名称列表:', error);
         });
     }
 
@@ -18437,7 +18818,7 @@
             scheduleManagerAppearanceSync();
             if (avatarRuntime) avatarRuntime.scheduleReconcile(80);
             if (reason === 'superseded' || !themeRuntime.isApplyCurrent(requestId)) { if (cb) cb(false, 'superseded'); return; }
-            if (window.ThemeMgrDiagnostics) window.ThemeMgrDiagnostics.recordOperation('应用美化绑定背景', backgroundOk !== false, { theme: themeName, reason: reason || '', selected: selectedBackground || 'default' });
+            try { if (global.ThemeMgrDiagnostics && typeof global.ThemeMgrDiagnostics.recordOperation === 'function') global.ThemeMgrDiagnostics.recordOperation('应用美化绑定背景', backgroundOk !== false && reason !== 'visual-only', { theme: themeName, reason: reason || '', selected: selectedBackground || 'default' }); } catch (_) {}
             themeAssetsApi.sync(themeName, function () { return themeRuntime.isApplyCurrent(requestId); }).then(function (scriptResult) {
                 var finalReason = reason || (scriptResult && !scriptResult.ok ? 'scripts-failed' : undefined);
                 if (cb) cb(themeRuntime.isApplyCurrent(requestId) && backgroundOk !== false, themeRuntime.isApplyCurrent(requestId) ? finalReason : 'superseded');
@@ -18596,7 +18977,7 @@
                 if (cb) cb(true);
             })
             .catch(function (err) {
-                console.warn('[美化管理] 原生主题缓存不可刷新，兜底应用视觉样式:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 原生主题缓存不可刷新，兜底应用视觉样式:', err);
                 applyThemeVisuals(theme);
                 if (cb) cb(true);
             });
@@ -18747,7 +19128,7 @@
     function checkExtensionUpdate(force) {
         if (!extensionUpdater) return Promise.resolve(getExtensionUpdateState());
         return extensionUpdater.check({ force: force === true }).catch(function (error) {
-            console.warn('[美化管理] 在线更新检查失败:', error);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 在线更新检查失败:', error);
             throw error;
         });
     }
@@ -18776,7 +19157,7 @@
                 }, 900);
             }).catch(function (error) {
                 closeSheet(confirmSheet);
-                console.warn('[美化管理] 在线更新失败:', error);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 在线更新失败:', error);
                 toast('更新失败，当前插件文件未被覆盖；请检查网络或 Git 状态', true);
             });
         });
@@ -18929,7 +19310,7 @@
     function renameAvatarNativeTheme(oldName, newName) {
         if (!avatarRuntime || typeof avatarRuntime.renameThemeNativeViews !== 'function') return Promise.resolve({ moved: 0 });
         return avatarRuntime.renameThemeNativeViews(oldName, newName).catch(function (error) {
-            console.warn('[美化管理] 角色原头像调整随美化改名迁移失败:', error);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 角色原头像调整随美化改名迁移失败:', error);
             toast('美化已改名，但角色原头像调整迁移失败，请暂时不要继续改名', true);
             return { moved: 0, error: error };
         });
@@ -18938,7 +19319,7 @@
     function removeAvatarNativeThemes(themeNames) {
         if (!avatarRuntime || typeof avatarRuntime.removeThemeNativeViews !== 'function') return Promise.resolve({ removed: 0 });
         return avatarRuntime.removeThemeNativeViews(themeNames).catch(function (error) {
-            console.warn('[美化管理] 已删除美化的角色原头像调整清理失败:', error);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 已删除美化的角色原头像调整清理失败:', error);
             return { removed: 0, error: error };
         });
     }
@@ -18962,7 +19343,7 @@
                 }
             })
             .catch(function (err) {
-                console.warn('[美化管理] 同步当前主题新名称失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 同步当前主题新名称失败:', err);
             });
     }
 
@@ -19018,7 +19399,7 @@
             })
             .catch(function (err) {
                 var reason = err && err.code ? err.code : 'failed';
-                console.warn('[美化管理] 重命名美化失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 重命名美化失败:', err);
                 if (cb) cb(false, reason);
             });
     }
@@ -19053,7 +19434,7 @@
                 });
             })
             .catch(function (err) {
-                console.warn('[美化管理] 删除美化失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 删除美化失败:', err);
                 if (cb) cb(false, err.message);
             });
     }
@@ -19089,21 +19470,21 @@
                 });
             })
             .catch(function (err) {
-                console.warn('[美化管理] 批量删除美化失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 批量删除美化失败:', err);
                 if (cb) cb(false, { error: err, removed: [], failed: [] });
             });
     }
 
     function saveThen(data, onSaved) {
         function failed(error) {
-            console.warn('[美化管理] 操作尚未持久化:', error);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 操作尚未持久化:', error);
             return false;
         }
         var write;
         try { write = save(data); }
         catch (error) { return Promise.resolve(failed(error)); }
         return Promise.resolve(write).then(onSaved, failed).catch(function (error) {
-            console.warn('[美化管理] 数据已保存，但界面更新失败:', error);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 数据已保存，但界面更新失败:', error);
             toast('数据已保存，但界面更新失败，请刷新页面', true);
             return false;
         });
@@ -19266,7 +19647,7 @@
             (diagnostics.orphanMetadata || []).length +
             (diagnostics.emptyMetadata || []).length +
             (diagnostics.inventoryWithoutMetadata || []).length;
-        if (warningCount > 0) console.warn('[美化管理] 导出前只读诊断（不阻止导出、不删除数据）:', diagnostics);
+        if (warningCount > 0) (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 导出前只读诊断（不阻止导出、不删除数据）:', diagnostics);
     }
 
     function buildSeriesManifestForBundle(data, themes, exportedPairs) {
@@ -19639,7 +20020,7 @@
         var validation = themeTransfer.validateImportThemes(finalThemes);
         if (validation.invalid.length > 0) {
             var invalidNames = validation.invalid.map(function (item) { return item.name; });
-            console.warn('[美化管理] 已拒绝不安全的导入主题:', validation.invalid);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 已拒绝不安全的导入主题:', validation.invalid);
             toast('导入已中止，不完整或不安全主题：' + invalidNames.join('、'), true);
             return Promise.resolve(false);
         }
@@ -19703,7 +20084,7 @@
                 relationshipDiagnostics = (opts.relationshipDiagnostics || []).concat(relationshipDiagnostics);
                 var rejectedRelationshipDiagnostics = relationshipDiagnostics.filter(function (item) { return item.severity !== 'info'; });
                 if (relationshipDiagnostics.length > 0) {
-                    console.warn('[美化管理] 导入关系诊断:', relationshipDiagnostics);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 导入关系诊断:', relationshipDiagnostics);
                 }
                 var skippedSeriesCount = (opts.skippedSeriesGroups || 0) + (seriesImport.skipped || 0);
                 var seriesImportText = (seriesImport.imported ? '，恢复 ' + seriesImport.imported + ' 个系列' : '') +
@@ -19711,9 +20092,9 @@
                     (rejectedRelationshipDiagnostics.length ? '；关系诊断 ' + rejectedRelationshipDiagnostics.length + ' 项（详情见控制台）' : '');
 
                 if (outcome.legacyPartials && outcome.legacyPartials.length > 0) {
-                    console.info('[美化管理] 旧版部分主题已使用同一份固定 baseline 按 SillyTavern 语义补齐:', outcome.legacyPartials);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).info('[美化管理] 旧版部分主题已使用同一份固定 baseline 按 SillyTavern 语义补齐:', outcome.legacyPartials);
                 }
-                if (failed.length > 0) console.warn('[美化管理] 批量导入失败项（已恢复覆盖前主题）:', failed);
+                if (failed.length > 0) (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 批量导入失败项（已恢复覆盖前主题）:', failed);
 
                 renderCatbar(); renderGrid(); renderBottomStatus();
                 if (typeof opts.afterSave === 'function' && successful.length > 0) opts.afterSave(successful);
@@ -19730,7 +20111,7 @@
                 }
             })
             .catch(function (err) {
-                console.warn('[美化管理] 导入美化失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 导入美化失败:', err);
                 var names = err && Array.isArray(err.details) ? err.details.map(function (item) { return item.name; }).join('、') : '';
                 toast((opts.failText || '导入美化失败') + (names ? '：' + names : '：' + (err && err.message ? err.message : err)), true);
                 throw err;
@@ -19755,7 +20136,7 @@
                 scheduleManagerAppearanceSync();
                 if (avatarRuntime) avatarRuntime.scheduleReconcile(80);
                 if (result.visualVerification && !result.visualVerification.ok) {
-                    console.warn('[ThemeManager] bound background skipped', {
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[ThemeManager] bound background skipped', {
                         requestedTheme: themeName,
                         currentTheme: getCurrentThemeName(),
                         requestId: result.requestId,
@@ -19768,7 +20149,7 @@
                 finishApplyTheme(themeName, cb, true, result.requestId, selectedBackground);
             })
             .catch(function (err) {
-                console.warn('[美化管理] 切换美化失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 切换美化失败:', err);
                 if (cb) cb(false, err && err.code ? err.code : 'load-failed', err);
             });
     }
@@ -21469,7 +21850,7 @@
             '<button class="tm-btn tm-btn-outline" data-bg-manage-categories style="width:100%;text-align:left"><i class="fa-solid fa-tags"></i> 管理分类（' + state.categories.length + '个）</button>' +
             '<div data-bg-category-panel hidden><div data-bg-category-list></div><button class="tm-btn tm-btn-outline" data-bg-new-category>新建分类</button></div>' +
             buildDisclosureHtml('tm-bg-settings-display', '界面显示', 'fa-display', interfaceHtml) +
-            buildDisclosureHtml('tm-bg-settings-data', '数据管理', 'fa-database', '<div class="tm-storage-info">背景 ' + backgroundPageState.names.length + ' 张 / 分类 ' + state.categories.length + ' 个</div><div class="tm-hint" style="margin-bottom:9px">图片保存在酒馆背景文件夹，分类、收藏和绑定与管理器同步保存。</div><button class="tm-btn tm-btn-outline" data-bg-import-annotations style="width:100%;margin-bottom:9px"><i class="fa-solid fa-file-import"></i> 导入背景标注</button><button class="tm-btn tm-btn-outline" data-bg-export-annotations style="width:100%;margin-bottom:9px"><i class="fa-solid fa-file-export"></i> 导出背景标注</button><button class="tm-btn tm-btn-outline" data-bg-settings-refresh style="width:100%;margin-bottom:9px"><i class="fa-solid fa-rotate"></i> 刷新背景列表</button><button class="tm-btn tm-btn-outline" data-bg-clear-cache style="width:100%;margin-bottom:9px"><i class="fa-solid fa-broom"></i> 清理临时缩略图缓存</button><button class="tm-btn tm-btn-outline" data-bg-export-log style="width:100%"><i class="fa-solid fa-file-export"></i> 导出诊断日志</button>') + extensionHtml);
+            buildDisclosureHtml('tm-bg-settings-data', '数据管理', 'fa-database', '<div class="tm-storage-info">背景 ' + backgroundPageState.names.length + ' 张 / 分类 ' + state.categories.length + ' 个</div><div class="tm-hint" style="margin-bottom:9px">图片保存在酒馆背景文件夹，分类、收藏和绑定与管理器同步保存。</div><button class="tm-btn tm-btn-outline" data-bg-import-annotations style="width:100%;margin-bottom:9px"><i class="fa-solid fa-file-import"></i> 导入背景标注</button><button class="tm-btn tm-btn-outline" data-bg-export-annotations style="width:100%;margin-bottom:9px"><i class="fa-solid fa-file-export"></i> 导出背景标注</button><button class="tm-btn tm-btn-outline" data-bg-settings-refresh style="width:100%;margin-bottom:9px"><i class="fa-solid fa-rotate"></i> 刷新背景列表</button><button class="tm-btn tm-btn-outline" data-bg-clear-cache style="width:100%;margin-bottom:9px"><i class="fa-solid fa-broom"></i> 清理临时缩略图缓存</button><button class="tm-btn tm-btn-outline" data-bg-export-log style="width:100%"><i class="fa-solid fa-file-export"></i> 导出 TXT 日志</button>') + extensionHtml);
         sheet.classList.add('tm-sheet-tall', 'tm-settings-sheet');
         sheet.querySelector('[data-bg-manage-categories]').onclick = function () {
             var panel = sheet.querySelector('[data-bg-category-panel]'); panel.hidden = !panel.hidden;
@@ -21691,15 +22072,10 @@
         }, true);
     }
     function applyLibraryBackground(name) {
-        Promise.all([import('/scripts/backgrounds.js'), import('/script.js')]).then(function (mods) {
-            var url = backgroundsApi.getBackgroundCssUrl(name);
-            mods[0].background_settings.name = name;
-            mods[0].background_settings.url = url;
-            var bg = document.getElementById('bg1');
-            if (bg) bg.style.backgroundImage = url;
-            if (typeof mods[1].saveSettingsDebounced === 'function') mods[1].saveSettingsDebounced();
-            toast('已应用背景');
-        }).catch(function () { toast('背景应用失败，请重试', true); });
+        return backgroundsApi.applyBackgroundName(name).then(function (result) {
+            if (result.reason === 'superseded') return;
+            toast(!result.ok ? '背景应用失败，请导出日志排查' : result.reason === 'visual-only' ? '已显示背景；宿主设置未确认保存，请导出日志排查' : '已应用背景', !result.ok || result.reason === 'visual-only');
+        });
     }
     function openBackgroundLibraryMenu(name) {
         var state = backgroundLibraryData(), meta = state.meta[name] || {};
@@ -21892,7 +22268,7 @@
                 openPopup(requestedPage);
             }).catch(function (err) {
                 popupWaitingForStorage = false;
-                console.warn('[美化管理] 打开管理器前等待存储失败:', err);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 打开管理器前等待存储失败:', err);
             });
             return;
         }
@@ -23072,7 +23448,7 @@
             if (!confirmThemeSwitch(item.name || themeName)) return;
             applyManualTheme(themeName, function (ok, reason, error) {
                 if (ok) {
-                    if (global.ThemeMgrDiagnostics) global.ThemeMgrDiagnostics.recordOperation('切换美化「' + item.name + '」', true);
+                    try { if (global.ThemeMgrDiagnostics) global.ThemeMgrDiagnostics.recordOperation('切换美化「' + item.name + '」', true); } catch (_) {}
                     var dd = load();
                     var refreshedItem = getLogicalItem(item.key, dd);
                     var meta = refreshedItem ? getItemMetaForWrite(dd, refreshedItem) : null;
@@ -23085,7 +23461,7 @@
                     renderBottomStatus();
                     updateBtn();
                 } else if (reason !== 'superseded' && reason !== 'cancelled') {
-                    if (global.ThemeMgrDiagnostics) global.ThemeMgrDiagnostics.recordOperation('切换美化「' + item.name + '」', false, { reason: reason, error: error && error.message ? error.message : '' });
+                    try { if (global.ThemeMgrDiagnostics) global.ThemeMgrDiagnostics.recordOperation('切换美化「' + item.name + '」', false, { reason: reason, error: error && error.message ? error.message : '' }); } catch (_) {}
                     if (reason === 'incomplete') toast('主题尚未完整加载，不能安全切换', true);
                     else if (reason === 'load-failed') toast('主题加载失败：' + (error && error.message ? error.message : '已保留当前主题'), true);
                     else if (reason === 'state-verify-failed') toast('主题状态未能确认切换成功，未切换绑定背景', true);
@@ -24452,7 +24828,7 @@
                 if (token !== avatarBindingOverviewToken || !button.parentNode) return;
                 var status = button.querySelector('.tm-theme-bind-copy small');
                 if (status) status.textContent = '头像绑定读取失败';
-                console.warn('[头像管理] 美化专属头像绑定读取失败:', error);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[头像管理] 美化专属头像绑定读取失败:', error);
             });
         }
 
@@ -24534,7 +24910,7 @@
                     if (token !== renderToken || kind !== selectedKind || !body.parentNode) return;
                     actions.innerHTML = '';
                     body.innerHTML = '<div class="tm-user-avatar-bind-loading">头像绑定读取失败</div>';
-                    console.warn('[头像管理] 美化专属头像绑定读取失败:', error);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[头像管理] 美化专属头像绑定读取失败:', error);
                 });
             }
             bindingSheet.addEventListener('click', function (event) {
@@ -24709,7 +25085,7 @@
                     });
                 });
             }).catch(function (error) {
-                console.error('[Theme Manager] preview image read failed', error);
+                (typeof window !== 'undefined' && window.ThemeMgrLogger || console).error('[Theme Manager] preview image read failed', error);
                 toast(error.message || '图片读取失败', true);
             });
         }
@@ -24746,6 +25122,7 @@
         var editorSession = editorDraftApi.createSession(captureEditSnapshot());
         var persistFailureUi = modules.persistFailureUi || ns.persistFailureUi;
         var diagnosticButton = sheet.querySelector('#tm-dcopy-diagnostic');
+        var saveTrace = null, applyTrace = null;
         var lastSaveDiagnosticText = '';
         var diagnosticRequestId = 0;
 
@@ -24802,12 +25179,13 @@
         }
 
         function handlePersistFailure(token, error) {
+            if (saveTrace) saveTrace.end(false, { stage: 'persist', error: error, draftRetained: true });
             if (!editorSession.failSave(token)) return;
             setEditorSaving(false);
             var normalized = storageApi && typeof storageApi.normalizePersistError === 'function'
                 ? storageApi.normalizePersistError(error)
                 : error;
-            console.warn('[美化管理] metadata 保存失败，草稿已保留:', normalized || error);
+            (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] metadata 保存失败，草稿已保留:', normalized || error);
             toast(persistFailureUi.formatMessage(normalized), true);
             lastSaveDiagnosticText = '';
             diagnosticButton.style.display = 'none';
@@ -24847,6 +25225,8 @@
             }
             var saveTicket = editorSession.beginSave(snapshot);
             if (!saveTicket) return;
+            saveTrace = beginDiagnostic('编辑器', '保存美化', { paired: Boolean(pair) });
+            if (saveTrace) saveTrace.step('准备图片');
             diagnosticRequestId += 1;
             lastSaveDiagnosticText = '';
             diagnosticButton.style.display = 'none';
@@ -24880,6 +25260,7 @@
                     if (!editorSession.isCurrent(saveTicket.token) || uploadFailed) return;
                     if (err) {
                         uploadFailed = true;
+                        if (saveTrace) saveTrace.end(false, { stage: 'images', error: err, draftRetained: true });
                         editorSession.failSave(saveTicket.token);
                         setEditorSaving(false);
                         toast('图片处理失败，草稿仍保留，请重试', true);
@@ -24887,11 +25268,12 @@
                     }
                     uploaded[variant] = result;
                     remaining -= 1;
-                    if (remaining === 0) prepareSaveTarget();
+                    if (remaining === 0) { if (saveTrace) saveTrace.step('图片准备完成'); prepareSaveTarget(); }
                 });
             });
 
             function failRename(reason) {
+                if (saveTrace) saveTrace.end(false, { stage: 'rename', reason: reason, draftRetained: true });
                 editorSession.failSave(saveTicket.token);
                 setEditorSaving(false);
                 if (reason === 'duplicate') toast('已有同名美化', true);
@@ -24912,6 +25294,7 @@
                     finishSave();
                     return;
                 }
+                if (saveTrace) saveTrace.step('重命名');
                 renameThemeEverywhere(currentOrdinaryThemeName, requestedName, function (ok, reason) {
                     if (!editorSession.isCurrent(saveTicket.token)) return;
                     if (!ok) { failRename(reason); return; }
@@ -24930,6 +25313,7 @@
                 var dd = cloneJson(load());
                 var refreshedItem = getLogicalItem(editorItemRef, dd);
                 if (!refreshedItem) {
+                    if (saveTrace) saveTrace.end(false, { stage: 'metadata', reason: 'item-changed', draftRetained: true });
                     editorSession.failSave(saveTicket.token);
                     setEditorSaving(false);
                     toast('美化已发生变化，请关闭后重试', true);
@@ -24967,6 +25351,7 @@
                 var settlePairPreference = refreshedItem.kind === 'pair'
                     ? beginPairPreferenceSave(refreshedItem.pairId) : function () {};
                 var persist;
+                if (saveTrace) saveTrace.step('提交本地持久化');
                 try {
                     persist = save(dd);
                 } catch (err) {
@@ -24976,8 +25361,9 @@
                 }
                 Promise.resolve(persist).then(function () {
                     settlePairPreference(true);
+                    if (saveTrace) saveTrace.end(true, { stage: 'durable', note: '扩展数据已落盘；后续宿主应用另行记录' });
                     if (!editorSession.completeSave(saveTicket.token, saveTicket.snapshot)) return;
-                    if (window.ThemeMgrDiagnostics) window.ThemeMgrDiagnostics.recordOperation('保存美化背景与脚本绑定', true, { themes: refreshedItem.themeNames.slice() });
+                    applyTrace = beginDiagnostic('编辑器', '应用已保存的绑定', { themeCount: refreshedItem.themeNames.length });
                     closeSheet(sheet, { force: true });
                     var editEffects = {
                         name: requestedName !== originalEditName,
@@ -24991,24 +25377,44 @@
                         var fixedTheme = savedPair && savedPair.preferredVariant && pairsApi.normalizeDayNightPreference(load().dayNightPreference).mode === 'custom'
                             ? pairsApi.getVariantTheme(load(), savedPair.id, savedPair.preferredVariant) : '';
                         if (fixedTheme && fixedTheme !== currentTheme) {
+                            var callbackFinished = false;
                             applyManualThemeWithBackground(fixedTheme, function (ok, reason) {
-                                toast(ok ? '✨ 已保存并应用固定版本' : '已保存；固定版本未能应用：' + reason, !ok);
-                                renderCatbar(); refreshSingleItemCard(refreshedItem.key, editEffects); renderBottomStatus(); updateBtn();
+                                if (callbackFinished) return;
+                                callbackFinished = true;
+                                try {
+                                    var complete = ok && reason !== 'visual-only' && reason !== 'scripts-failed';
+                                    applyTrace.end(complete, { stage: 'fixed-variant', reason: reason || 'applied', dataPersisted: true });
+                                    toast(complete ? '✨ 已保存并应用固定版本' : '已保存；固定版本未完整应用：' + reason, !complete);
+                                    renderCatbar(); refreshSingleItemCard(refreshedItem.key, editEffects); renderBottomStatus(); updateBtn();
+                                } catch (error) {
+                                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).error('[美化管理] 数据已保存，固定版本回调界面失败:', error);
+                                    toast('数据已保存；后续界面失败，请导出日志排查', true);
+                                }
                             });
                             return;
                         }
-                        themeAssetsApi.sync(currentTheme, function () { return getCurrentThemeName() === currentTheme; });
-                        applyBoundBackground(currentTheme, function () {
-                            toast('✨ 已保存');
+                        return Promise.all([
+                            themeAssetsApi.sync(currentTheme, function () { return getCurrentThemeName() === currentTheme; }),
+                            applyBoundBackground(currentTheme, null, function () { return getCurrentThemeName() === currentTheme; }),
+                        ]).then(function (results) {
+                            var scriptsOk = Boolean(results[0] && results[0].ok === true), background = results[1] || {}, reason = background.reason;
+                            var partial = !scriptsOk || background.ok === false || reason === 'visual-only';
+                            applyTrace.end(!partial, { stage: 'host-apply', scriptsOk: scriptsOk, backgroundReason: reason || 'applied', dataPersisted: true });
+                            toast(reason === 'visual-only' ? '已保存；背景仅视觉应用，宿主设置未确认保存' : background.ok === false ? '已保存；背景应用未完成：' + (reason || 'unknown') : !scriptsOk ? '已保存；脚本绑定未完整应用，请导出日志' : '✨ 已保存', partial);
                             renderCatbar(); refreshSingleItemCard(refreshedItem.key, editEffects); renderBottomStatus();
                         });
                     } else {
+                        applyTrace.end(true, { stage: 'not-current', note: '非当前美化，无需立即应用', dataPersisted: true });
                         toast('✨ 已保存');
                         renderCatbar(); refreshSingleItemCard(refreshedItem.key, editEffects);
                     }
-                }).catch(function (err) {
+                }, function (err) {
                     settlePairPreference(false);
                     handlePersistFailure(saveTicket.token, err);
+                }).catch(function (err) {
+                    if (applyTrace) applyTrace.end(false, { stage: 'post-save', error: err, dataPersisted: true });
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).error('[美化管理] 数据已保存，后续界面或应用失败:', err);
+                    toast('数据已保存；后续应用失败，请导出日志排查', true);
                 });
             }
         });
@@ -25098,7 +25504,7 @@
             }
         }
 
-        if (relationshipDiagnostics.length > 0) console.warn('[美化管理] 标注备份关系诊断:', relationshipDiagnostics);
+        if (relationshipDiagnostics.length > 0) (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 标注备份关系诊断:', relationshipDiagnostics);
         return Promise.resolve(save(dd)).then(function () {
             if (bindingController && importedBindingCount) bindingController.reconcile();
             renderCatbar();
@@ -25172,7 +25578,7 @@
                         });
                     })
                     .catch(function (err) {
-                        console.warn('[美化管理] 导出分类安全检查失败:', err);
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 导出分类安全检查失败:', err);
                         toast('导出分类已中止：' + err.message, true);
                     });
             });
@@ -25402,22 +25808,32 @@
         });
     }
     async function exportThemeManagerMigrationZip() {
+        var trace = beginDiagnostic('迁移', '导出迁移 ZIP'), stage = 'read-data';
+        try {
+        trace.step('读取主题与头像清单');
         toast('正在收集迁移数据…');
         var dataResponse = await fetch('/api/plugins/theme-manager-custom/data', { cache: 'no-store' });
         if (!dataResponse.ok) throw new Error('读取后端数据失败：HTTP ' + dataResponse.status);
         var dataPayload = await dataResponse.json(), stateResponse = await fetch('/api/plugins/theme-manager-custom/avatars/state', { cache: 'no-store' });
         var statePayload = stateResponse.ok ? await stateResponse.json() : { manifest: null };
+        if (!stateResponse.ok) trace.step('头像清单未能读取', { status: stateResponse.status }, 'W');
         var data = dataPayload.data || {}, avatarManifest = statePayload.manifest || null, names = new Set();
         migrationImageNames(data, names); migrationImageNames(avatarManifest, names);
         var entries = { 'manifest.json': JSON.stringify({ type: 'theme-manager-migration', version: 1, exportedAt: new Date().toISOString(), imageCount: names.size }), 'theme-manager.json': JSON.stringify(data), 'avatar-manifest.json': JSON.stringify(avatarManifest), 'images/': new Uint8Array(0) }, imageNames = Array.from(names), done = 0;
+        stage = 'read-images'; trace.step('收集图片', { total: imageNames.length });
         for (var i = 0; i < imageNames.length; i++) {
             var imageResponse = await fetch('/api/plugins/theme-manager-custom/images/' + encodeURIComponent(imageNames[i]), { cache: 'no-store' });
             if (!imageResponse.ok) continue;
             entries['images/' + imageNames[i]] = new Uint8Array(await imageResponse.arrayBuffer()); done++;
         }
+        stage = 'download'; trace.step('构建 ZIP 并触发下载', { completed: done, total: imageNames.length });
         var blob = new Blob([buildUncompressedZip(entries)], { type: 'application/zip' }), url = URL.createObjectURL(blob), link = document.createElement('a');
         link.href = url; link.download = 'theme-manager-migration-' + new Date().toISOString().slice(0, 10) + '.zip'; document.body.appendChild(link); link.click(); link.remove(); setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
-        toast('✅ 迁移 ZIP 已导出：图片 ' + done + ' / ' + imageNames.length + ' 张');
+        var complete = done === imageNames.length && stateResponse.ok;
+        trace.end(complete, { stage: 'download-triggered', images: done, total: imageNames.length, avatarManifestRead: stateResponse.ok, note: '仅已触发下载，文件是否保存由宿主决定' });
+        toast('迁移 ZIP 已触发下载：图片 ' + done + ' / ' + imageNames.length + ' 张' + (complete ? '' : '；存在缺失数据，请查看日志'), !complete);
+        return { ok: complete, downloadTriggered: true, images: done, total: imageNames.length };
+        } catch (error) { trace.end(false, { stage: stage, error: error }); throw error; }
     }
 
     function readStoredZip(arrayBuffer) {
@@ -25454,11 +25870,15 @@
         });
     }
     async function importThemeManagerMigrationZip(file) {
+        var trace = beginDiagnostic('迁移', '导入迁移 ZIP'), stage = 'read-zip', dataPersisted = false, avatarIncomplete = false;
+        try {
+        trace.step('读取并验证 ZIP');
         var files = readStoredZip(await file.arrayBuffer()), manifest = files['manifest.json'] && jsonBytes(files['manifest.json']);
         if (!manifest || manifest.type !== 'theme-manager-migration' || manifest.version !== 1) throw new Error('迁移包版本不兼容');
         var importedData = files['theme-manager.json'] && jsonBytes(files['theme-manager.json']);
         if (!importedData || typeof importedData !== 'object') throw new Error('迁移包缺少主题管理数据');
         var imageMap = {}, imageNames = Object.keys(files).filter(function (name) { return name.indexOf('images/') === 0 && name !== 'images/'; });
+        stage = 'upload-images'; trace.step('上传图片', { total: imageNames.length });
         for (var i = 0; i < imageNames.length; i++) {
             var imageName = imageNames[i], response = await fetch('/api/plugins/theme-manager-custom/images', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dataUrl: bytesDataUrl(files[imageName], imageName) }) });
             if (!response.ok) throw new Error('图片导入失败：' + imageName);
@@ -25471,25 +25891,34 @@
         merged.themeMeta = Object.assign({}, current.themeMeta || {}, importedData.themeMeta || {});
         if (importedData.series) merged.series = importedData.series;
         if (importedData.dayNight) merged.dayNight = importedData.dayNight;
-        await save(merged);
+        stage = 'persist'; trace.step('提交主题分类与绑定');
+        await save(merged); dataPersisted = true; trace.step('主题数据已落盘');
         var avatarBytes = files['avatar-manifest.json'];
         if (avatarBytes) {
+            stage = 'avatar-manifest'; trace.step('同步头像清单');
             var avatarManifest = jsonBytes(avatarBytes);
             rewriteMigratedImageUrls(avatarManifest, imageMap);
             try {
-                var avatarState = await fetch('/api/plugins/theme-manager-custom/avatars/state', { cache: 'no-store' }).then(function (r) { return r.json(); });
-                if (avatarManifest && avatarState && avatarState.datasetId) {
-                    await fetch('/api/plugins/theme-manager-custom/avatars/manifest', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ datasetId: avatarState.datasetId, expectedRevision: avatarState.revision || 0, manifest: avatarManifest }) });
+                if (avatarManifest) {
+                    var avatarStateResponse = await fetch('/api/plugins/theme-manager-custom/avatars/state', { cache: 'no-store' });
+                    if (!avatarStateResponse.ok) throw new Error('读取头像状态失败：HTTP ' + avatarStateResponse.status);
+                    var avatarState = await avatarStateResponse.json();
+                    if (!avatarState || !avatarState.datasetId) throw new Error('头像数据集未就绪');
+                    var avatarPut = await fetch('/api/plugins/theme-manager-custom/avatars/manifest', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ datasetId: avatarState.datasetId, expectedRevision: avatarState.revision || 0, manifest: avatarManifest }) });
+                    if (!avatarPut.ok) throw new Error('保存头像清单失败：HTTP ' + avatarPut.status);
                 }
-            } catch (avatarError) { console.warn('[美化管理] 头像清单导入跳过:', avatarError); }
+            } catch (avatarError) { avatarIncomplete = true; trace.step('头像清单同步失败', { error: avatarError, dataPersisted: true }, 'W'); (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 头像清单导入跳过:', avatarError); }
         }
         invalidateLibraryView();
-        toast('迁移包导入完成：图片 ' + imageNames.length + ' 张，分类和绑定已合并');
-        if (lastAppPage === 'themes') renderGrid();
+        toast(avatarIncomplete ? '主题分类与绑定已保存；头像清单导入未完成，请导出日志' : '迁移包导入完成：图片 ' + imageNames.length + ' 张，分类和绑定已合并', avatarIncomplete);
+        stage = 'render'; if (lastAppPage === 'themes') renderGrid();
+        trace.end(!avatarIncomplete, { stage: avatarIncomplete ? 'avatar-manifest' : 'durable', images: imageNames.length, dataPersisted: true });
+        return { ok: !avatarIncomplete, dataPersisted: true, avatarIncomplete: avatarIncomplete };
+        } catch (error) { trace.end(false, { stage: stage, dataPersisted: dataPersisted, error: error }); try { error.themeManagerDataPersisted = dataPersisted; } catch (_) {} throw error; }
     }
     function chooseThemeManagerMigrationZip() {
         var input = document.createElement('input'); input.type = 'file'; input.accept = '.zip,application/zip';
-        input.onchange = function () { var file = input.files && input.files[0]; if (!file) return; importThemeManagerMigrationZip(file).catch(function (error) { console.error('[美化管理] 迁移包导入失败:', error); toast('迁移包导入失败：' + error.message, true); }); };
+        input.onchange = function () { var file = input.files && input.files[0]; if (!file) return; importThemeManagerMigrationZip(file).catch(function (error) { (typeof window !== 'undefined' && window.ThemeMgrLogger || console).error('[美化管理] 迁移包导入失败:', error); toast((error.themeManagerDataPersisted ? '主题数据已保存；后续导入未完成：' : '迁移包导入失败：') + error.message, true); }); };
         input.click();
     }
 
@@ -25543,7 +25972,7 @@
             '<div class="tm-field"><label>系列排列顺序</label><select id="tm-series-order-mode"><option value="current"' + (d.seriesOrderMode === 'current' ? ' selected' : '') + '>保持现状</option><option value="series-first"' + (d.seriesOrderMode === 'series-first' ? ' selected' : '') + '>系列在上，单个美化在下</option><option value="single-first"' + (d.seriesOrderMode === 'single-first' ? ' selected' : '') + '>单个美化在上，系列在下</option></select><div class="tm-hint">只调整当前分类页面的显示顺序，不改变系列成员和分类数据。</div></div>' +
             '<div class="tm-row-inline"><label>显示使用次数</label><input type="checkbox" class="tm-chk" id="tm-show-freq" ' + (d.showFreq !== false ? 'checked' : '') + ' /></div>';
         var otherSettingsHtml =
-            '<div class="tm-field"><button type="button" class="tm-btn tm-btn-outline" id="tm-export-diagnostics"><i class="fa-solid fa-file-export"></i> 导出诊断日志</button><button type="button" class="tm-btn tm-btn-outline" id="tm-clear-success-logs" style="margin-top:8px"><i class="fa-solid fa-broom"></i> 清理成功日志</button><div class="tm-hint">日志格式为 [时间] 操作：结果。成功日志可按数量清理，失败和报错日志永久保留。</div></div>' +
+            '<div class="tm-field"><button type="button" class="tm-btn tm-btn-outline" id="tm-export-diagnostics"><i class="fa-solid fa-file-export"></i> 导出 TXT 日志</button><button type="button" class="tm-btn tm-btn-outline" id="tm-clear-success-logs" style="margin-top:8px"><i class="fa-solid fa-broom"></i> 清理成功日志</button><button type="button" class="tm-btn tm-btn-danger" id="tm-clear-all-logs" style="margin-top:8px">清空全部日志（包含错误）</button><div class="tm-hint">TXT 日志按时间、级别和操作记录，包含上次与本次运行。普通运行窗口每次最多 400 条 / 96000 字符；已收录错误与警告单独保留，不会随窗口轮换删除；存储不可写且内存已满时，新错误只计数。可清理成功记录；清空全部日志会包含错误，请先导出交由开发者排查 bug。存储空间不足时请及时导出。</div></div>' +
             '<div class="tm-row-inline"><label class="tm-setting-copy"><span>启用头像管理</span><small>开启后可从左上角切换到头像管理，使用头像库、绑定与原头像调整；关闭后同时停用聊天头像替换</small></label><input type="checkbox" class="tm-chk" id="tm-avatar-manager-enabled" ' + (d.avatarManagerEnabled !== false ? 'checked' : '') + ' /></div>' +
             '<div class="tm-row-inline"><label class="tm-setting-copy"><span>启用背景管理</span><small>开启后提供背景管理页面、分类、收藏和上传；停用时保留已有绑定与标注，不删除任何数据</small></label><input type="checkbox" class="tm-chk" id="tm-background-manager-enabled" ' + (d.backgroundManagerEnabled !== false ? 'checked' : '') + ' /></div>' +
             '<div class="tm-field"><label>绑定通用背景</label><button type="button" class="tm-bg-bind-card" id="tm-common-background">' +
@@ -25619,7 +26048,12 @@
         ].join(''));
         sheet.classList.add('tm-sheet-tall', 'tm-settings-sheet');
         sheet.querySelector('#tm-imp-migration').onclick = chooseThemeManagerMigrationZip;
-        sheet.querySelector('#tm-exp-migration').onclick = function () { exportThemeManagerMigrationZip().catch(function (error) { console.error('[美化管理] 迁移包导出失败:', error); toast('迁移包导出失败：' + error.message, true); }); };
+        sheet.querySelector('#tm-exp-migration').onclick = function () { exportThemeManagerMigrationZip().catch(function (error) { (typeof window !== 'undefined' && window.ThemeMgrLogger || console).error('[美化管理] 迁移包导出失败:', error); toast('迁移包导出失败：' + error.message, true); }); };
+        sheet.querySelector('#tm-clear-all-logs').onclick = function () {
+            var result = global.ThemeMgrDiagnostics.clearAll();
+            if (result.cleared) toast('全部日志已清空');
+            else if (result.error) toast('日志未能全部清空，请先导出后重试', true);
+        };
         sheet.querySelector('#tm-clear-success-logs').onclick = function () {
             var count = global.ThemeMgrDiagnostics.getSuccessCount();
             if (!count) { toast('没有可清理的成功日志'); return; }
@@ -25824,7 +26258,7 @@
                     return false;
                 }
                 return initializeAvatarManagerRuntime().catch(function (error) {
-                    console.warn('[头像管理] 启用后启动失败:', error);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[头像管理] 启用后启动失败:', error);
                     toast(error.message || '头像管理启动失败', true);
                     return false;
                 });
@@ -26010,7 +26444,7 @@
                         openThemeImportCategorySheet(payload, { afterThemeSave: true });
                         toast('✅ 已导入美化：' + theme.name);
                     }).catch(function (refreshError) {
-                        console.warn('[美化管理] 导入后读取完整主题列表失败，使用普通刷新:', refreshError);
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 导入后读取完整主题列表失败，使用普通刷新:', refreshError);
                         fetchThemeList(function () {
                             var payload = { themes: [theme], themeMeta: Object.create(null), categories: [], dayNightPairs: [], seriesGroups: [] };
                             openThemeImportCategorySheet(payload, { afterThemeSave: true });
@@ -26018,7 +26452,7 @@
                         });
                     });
                 }).catch(function (error) {
-                    console.warn('[美化管理] 原版方式导入美化失败:', error);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 原版方式导入美化失败:', error);
                     toast('导入美化失败：' + (error.message || error), true);
                 }).finally(function () { inp.value = ''; });
             });
@@ -26048,7 +26482,7 @@
                         } catch (err) { errors.push(err.message); }
                     });
                     if (errors.length > 0) {
-                        console.warn('[美化管理] 批量导入解析错误:', errors);
+                        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 批量导入解析错误:', errors);
                         if (!confirm('有 ' + errors.length + ' 个文件/主题解析失败，将跳过它们继续导入其余内容。是否继续？')) return;
                     }
                     importThemePayload(payload, { failText: '批量导入美化失败' });
@@ -26087,7 +26521,7 @@
                     });
                 })
                 .catch(function (err) {
-                    console.warn('[美化管理] 导出美化包安全检查失败:', err);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 导出美化包安全检查失败:', err);
                     toast('导出美化包已中止：' + err.message, true);
                 });
         });
@@ -26148,7 +26582,7 @@
                     toast('已清除 ' + cleanup.removed.length + ' 项孤儿标注');
                 }).catch(function (error) {
                     clearButton.disabled = false;
-                    console.warn('[美化管理] 清除孤儿标注保存失败:', error);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[美化管理] 清除孤儿标注保存失败:', error);
                     toast('清除孤儿标注保存失败，请重试', true);
                 });
             });
@@ -26460,7 +26894,7 @@
             if (bindingController && !avatarRecoveryGateLocked) bindingController.start();
             if (avatarCoordinator && avatarRuntime) {
                 initializeAvatarManagerRuntime().catch(function (error) {
-                    console.warn('[头像管理] 本地存储初始化失败或数据冲突:', error);
+                    (typeof window !== 'undefined' && window.ThemeMgrLogger || console).warn('[头像管理] 本地存储初始化失败或数据冲突:', error);
                     toast(error.message || '头像本地存储初始化失败', true);
                 });
             }
@@ -26490,6 +26924,6 @@
     }
 
     start().catch(function (err) {
-        console.error('[美化管理] 初始化失败:', err);
+        (typeof window !== 'undefined' && window.ThemeMgrLogger || console).error('[美化管理] 初始化失败:', err);
     });
 })();
