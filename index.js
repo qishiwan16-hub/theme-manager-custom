@@ -22505,9 +22505,12 @@
             ov.querySelector('#tm-batch-toggle').classList.toggle('on', batchMode);
             renderGrid();
         });
-        ov.querySelector('#tm-bg-refresh').onclick = refreshBackgroundPage;
-        ov.querySelector('#tm-bg-upload').onclick = pickBackgroundUploads;
-        ov.querySelector('#tm-bg-batch').onclick = function () {
+        var backgroundRefreshButton = ov.querySelector('#tm-bg-refresh');
+        var backgroundUploadButton = ov.querySelector('#tm-bg-upload');
+        var backgroundBatchButton = ov.querySelector('#tm-bg-batch');
+        if (backgroundRefreshButton) backgroundRefreshButton.onclick = refreshBackgroundPage;
+        if (backgroundUploadButton) backgroundUploadButton.onclick = pickBackgroundUploads;
+        if (backgroundBatchButton) backgroundBatchButton.onclick = function () {
             backgroundPageState.batchMode = !backgroundPageState.batchMode; backgroundPageState.selected.clear();
             this.classList.toggle('on', backgroundPageState.batchMode); renderBackgroundPage();
         };
