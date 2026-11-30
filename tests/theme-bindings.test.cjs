@@ -340,6 +340,8 @@ test('successful native background deletion emits a binding update, rejected del
     window.dispatchEvent = event => window.emit(event.type, event);
     window.addEventListener('theme-manager-background-deleted', event => received.push(event.detail.name));
     const context = vm.createContext({ window, performance, URL, CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } } });
+    window.URL = URL;
+    window.CustomEvent = context.CustomEvent;
     const boundary = source.indexOf('/* BEGIN MODULE 01/29:');
     assert.ok(boundary > 0);
     vm.runInContext(source.slice(0, boundary), context);
