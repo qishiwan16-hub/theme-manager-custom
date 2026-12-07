@@ -90,7 +90,7 @@ test('facade logs Error objects passed as the first argument without changing ho
 test('extension clicks and changes are recorded in capture mode without input values or host clicks', () => {
     const h = harness();
     const control = { tagName: 'INPUT', id: 'tm-test-PRIVATE-DYNAMIC-ID', value: 'PRIVATE INPUT', className: 'tm-control', getAttributeNames: () => ['data-action'], getAttribute: name => name === 'data-action' ? 'save' : null };
-    const target = { closest: selector => selector.startsWith('.tm-overlay') ? {} : control };
+    const target = { closest: selector => selector.startsWith('.tm-overlay') ? {} : selector === '.tm-diagnostics-sheet' ? null : control };
     h.listeners['document:click']({ type: 'click', target, isTrusted: true });
     h.listeners['document:change']({ type: 'change', target });
     h.listeners['document:click']({ type: 'click', target: { closest: () => null } });
@@ -118,7 +118,9 @@ test('failed-save copy diagnostics are text and every diagnostic download uses t
     const end = source.indexOf('/* END MODULE', begin);
     const window = {}; vm.runInNewContext(source.slice(source.lastIndexOf('(function (global)', begin), end), { window });
     assert.ok(window.ThemeMgrModules.persistFailureUi.formatDiagnostic({ reason: 'quota' }).includes('quota'));
-    assert.match(source, /tm-clear-all-logs/); assert.match(source, /data-bg-export-log.*ThemeMgrDiagnostics\.export/);
+    assert.match(source, /tm-clear-all-logs/);
+    for (const page of ['themes', 'backgrounds', 'avatars']) assert.ok(source.includes(`bindDiagnosticsEntry(sheet, '${page}');`));
+    assert.match(source, /global\.ThemeMgrDiagnostics\.export\(summary\)/);
     assert.doesNotMatch(source, /theme-manager-(?:diagnostic|log)[^\n]*\.json/);
 });
 
@@ -368,4 +370,94 @@ test('main migration diagnostics retain existing return value and saved feedback
     assert.equal(await h.run(), undefined);
     assert.equal(h.messages.at(-1)[0], '迁移包导入完成：图片 0 张，分类和绑定已合并');
     assert.equal(h.events.at(-1).ok, false);
+});
+
+test('preview filters both runs, limits results and leaves archived logs untouched', () => {
+    let h = harness();
+    h.api.record('archived-only-error', null, 'E'); h.api.flush();
+    h = harness(h.values);
+    h.api.record('previous-warning', null, 'W'); h.api.flush();
+    h = harness(h.values);
+    h.api.record('current-error', { token: 'PRIVATE_TOKEN' }, 'E');
+    h.api.record('current-warning', null, 'W');
+    for (let i = 0; i < 100; i++) h.api.record('info-' + i);
+    const before = [...h.values], writes = h.writes();
+    const issues = h.api.getPreview();
+    assert.deepEqual(Array.from(issues.rows, row => [row.message, row.run]), [
+        ['current-warning', '本次'], ['current-error', '本次'], ['previous-warning', '上次'],
+    ]);
+    assert.doesNotMatch(issues.rows[1].details, /PRIVATE_TOKEN/);
+    assert.deepEqual(Array.from(h.api.getPreview('error').rows, row => row.message), ['current-error']);
+    const all = h.api.getPreview('all');
+    assert.equal(all.rows.length, 80); assert.ok(all.matches > all.rows.length);
+    assert.equal(all.rows[0].message, 'info-99');
+    issues.rows[0].message = 'changed';
+    assert.equal(h.api.getPreview().rows[0].message, 'current-warning');
+    assert.deepEqual([...h.values], before); assert.equal(h.writes(), writes);
+    assert.match(h.api.toText(), /archived-only-error/);
+});
+
+test('preview flags protected storage and does not record its own interactions', () => {
+    const h = harness(new Map([[KEY, 'invalid JSON']]));
+    assert.equal(h.api.getPreview().protectedStorage, true);
+    const before = h.api.getPreview('all').matches;
+    const target = { closest: selector => selector === '.tm-diagnostics-sheet' || selector.startsWith('.tm-overlay') ? {} : null };
+    h.listeners['document:click']({ type: 'click', target });
+    h.listeners['document:change']({ type: 'change', target });
+    assert.equal(h.api.getPreview('all').matches, before);
+});
+
+test('diagnostics sheet renders log text literally, refreshes filters and exports with optional summary fallback', async () => {
+    const uiSource = source.slice(source.indexOf('    function diagnosticsEntryHtml()'), source.indexOf('    function openSettingsSheet()'));
+    function node(tag) {
+        return {
+            tag, children: [], dataset: {}, attributes: {}, classList: { add() {} },
+            setAttribute(key, value) { this.attributes[key] = value; },
+            appendChild(child) { this.children.push(child); },
+            set textContent(value) { this.children = []; this.text = value; },
+            set innerHTML(_) { assert.fail('log entries must be rendered as text'); },
+            focus() { this.focused = true; },
+        };
+    }
+    const nodes = new Map(), filters = [], exported = [], toasts = [];
+    const sheet = Object.assign(node('sheet'), {
+        isConnected: true, addEventListener() {},
+        querySelector(key) { if (!nodes.has(key)) nodes.set(key, node(key)); return nodes.get(key); },
+    });
+    sheet.querySelector('#tm-log-filter').value = 'issues';
+    const trigger = Object.assign(node('button'), { isConnected: true });
+    const state = { phase: 'conflict', reason: 'both-present', error: { details: 'PRIVATE_AVATAR_DATA' } };
+    const api = {
+        getPreview(filter) {
+            filters.push(filter);
+            return { rows: [{ level: 'E', message: '<img src=x>', details: '<b>literal</b>', repeat: 2 }], matches: 1, cap: 80 };
+        },
+        export(summary) { exported.push(summary); },
+        getSuccessCount() { return 7; },
+        clearSuccessful() { assert.fail('cancelled prompt must not clear logs'); },
+    };
+    const c = {
+        global: { ThemeMgrDiagnostics: api, prompt: () => null }, createSheet: () => sheet,
+        closeSheet() { sheet.isConnected = false; return true; }, buildDisclosureHtml: () => '',
+        stThemeList: [], backgroundPageState: { names: [] }, getServerMode: () => true,
+        document: { createElement: node, createDocumentFragment: () => node('fragment') },
+        avatarCoordinator: { getState: () => state }, storageApi: { collectDiagnostics() { throw new Error('unavailable'); } },
+        toast: (...args) => toasts.push(args),
+    };
+    vm.runInNewContext(uiSource, c);
+    c.openDiagnosticsSheet('avatars', trigger);
+    const row = nodes.get('[data-log-list]').children[0].children[0];
+    assert.equal(row.children[1].text, '<img src=x>（重复 2 次）');
+    assert.equal(row.children[2].children[1].text, '<b>literal</b>');
+    assert.match(nodes.get('[data-log-status]').text, /本地和后端均有头像数据/);
+    nodes.get('#tm-log-filter').value = 'all'; nodes.get('#tm-log-filter').onchange();
+    assert.deepEqual(filters, ['issues', 'all']);
+    nodes.get('#tm-clear-success-logs').onclick();
+    assert.deepEqual(toasts, []);
+    await nodes.get('#tm-export-diagnostics').onclick();
+    assert.equal(exported.length, 1); assert.equal(exported[0].page, 'avatars');
+    assert.match(exported[0].avatarStorage, /已停止自动接管/);
+    assert.doesNotMatch(JSON.stringify(exported[0]), /PRIVATE_AVATAR_DATA/);
+    nodes.get('[data-log-close]').onclick();
+    assert.equal(trigger.focused, true);
 });

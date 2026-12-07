@@ -268,7 +268,27 @@
             (blockedEnvelope ? '旧存储受保护：原始日志仍在本地，因过大或无法解析，本 TXT 无法完整包含这些旧证据；普通运行日志暂不能覆盖原记录。请交开发者处理，勿先全清。\n' : '') +
             (summary ? '导出摘要：' + detailText(summary) + '\n' : '') + '\n' + runText('上一次运行', previous) + '\n\n' + runText('本次运行', snapshot()) + archive + '\n';
     }
+    function getPreview(filter) {
+        var rows = [], matches = 0, cap = 80;
+        function scan(run, label) {
+            for (var i = run.length - 1; i >= 0; i--) {
+                var entry = run[i];
+                if (filter === 'error' ? entry.level !== 'E' : filter !== 'all' && entry.success !== false) continue;
+                matches++;
+                if (rows.length >= cap) continue;
+                rows.push({ run: label, time: stamp(entry.lastTime || entry.time), level: entry.level,
+                    module: entry.module, message: entry.message, details: entry.details, repeat: entry.repeat });
+            }
+        }
+        scan(entries, '本次');
+        if (previous) scan(previous.entries, '上次');
+        return { rows: rows, matches: matches, cap: cap,
+            dropped: dropped + (previous ? previous.dropped : 0),
+            missed: overflow.count + (previous && previous.overflow ? previous.overflow.count : 0),
+            storageIssue: Boolean(storageError || archiveError), protectedStorage: blockedEnvelope };
+    }
     global.ThemeMgrDiagnostics = {
+        getPreview: getPreview,
         record: record, recordOperation: recordOperation, begin: begin, flush: flush, toText: toText, formatDetails: detailText,
         getEntries: function () { return entries.map(function (entry) { return Object.assign({}, entry); }); },
         getSuccessCount: function () { return entries.concat(previous ? previous.entries : []).filter(function (entry) { return entry.success !== false; }).length; },
@@ -363,7 +383,7 @@
                 var target = event.target && (event.target.nodeType === 3 ? event.target.parentElement : event.target);
                 if (!target || typeof target.closest !== 'function') return;
                 var root = target.closest('.tm-overlay,.tm-sheet-overlay,.tm-lightbox,#tm-fab-main,#theme-manager-custom-ext-btn');
-                if (!root) return;
+                if (!root || target.closest('.tm-diagnostics-sheet')) return;
                 var control = target.closest('button,a,input,select,textarea,summary,label,[role="button"],[data-action],[class*="tm-card"],[class*="tm-bg-library-card"]') || target;
                 // Attribute names identify static UI actions; values/text can contain theme names and paths.
                 var safeAttributes = /^(?:data-(?:action|bg-action|avatar-action|binding-action|current-binding-action|theme-avatar-action|avatar-dialog-action|avatar-global-action|confirm|cancel|save|clear|default|done|choice|background|script|star|remove|add|bg-export-log))$/;
@@ -15537,7 +15557,7 @@
 })(window);
 /* END MODULE 24/29: src/app-shell.js */
 
-/* BEGIN MODULE 25/29: src/styles.js | sha256:bf7f4ba875c69cd6ff9102731bc53ce275ffe8af5dc76527b2b3b115c8af03bb */
+/* BEGIN MODULE 25/29: src/styles.js | sha256:39a1d44d499d5a0c0279cb1e9fef797971c6461c6ca008b0db7cc98c9d0b33c1 */
 (function (global) {
     var ns = global.ThemeMgrModules = global.ThemeMgrModules || {};
 
@@ -15760,6 +15780,8 @@
             '.tm-sheet-content{padding:4px 20px 32px;}',
             '.tm-sheet-title{font-weight:700;font-size:1.05em;padding:10px 0 14px;display:flex;align-items:center;gap:8px;}',
             '.tm-sheet-title i{color:var(--SmartThemeQuoteColor,#7c6daf);}',
+            '.tm-log-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}.tm-log-toolbar select{max-width:100%;min-height:36px;color:inherit;background:var(--tm-bg2,var(--SmartThemeBackgroundColor,#1a1a1e));border:1px solid var(--tm-control-border,rgba(127,127,127,.35));border-radius:8px;padding:4px 8px}',
+            '.tm-log-list{list-style:none;padding:0;margin:8px 0 16px}.tm-log-row{border:1px solid var(--tm-control-border,rgba(127,127,127,.25));border-radius:10px;padding:9px 10px;margin-bottom:6px;overflow-wrap:anywhere}.tm-log-row[data-level=E]{border-inline-start:3px solid #e57373}.tm-log-row[data-level=W]{border-inline-start:3px solid #d99a52}.tm-log-meta,.tm-log-detail{font-size:.84em}.tm-log-detail{margin-top:4px;white-space:pre-wrap}.tm-log-status{margin:8px 0;overflow-wrap:anywhere}',
             '.tm-edit-sheet-title{justify-content:space-between;gap:12px;}',
             '.tm-edit-sheet-title>span{display:flex;align-items:center;gap:7px;min-width:0;}',
             '.tm-edit-sheet-title b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
@@ -17329,7 +17351,7 @@
 })(window);
 /* END MODULE 28/29: src/ui-events.js */
 
-/* BEGIN MODULE 29/29: src/ui-main.js | sha256:2a85058ce545d4d529f95a8f148bd9c4d4c54ff0055f2723aa32e70f623b80d2 */
+/* BEGIN MODULE 29/29: src/ui-main.js | sha256:a7357f8b8e498f62463200e9066bf94e912dcf7a55b58922df4b35663dae0fca */
 // ST美化管理主界面与控制器 v4.0
 // 基于穿搭管理 v14.5b 架构，对接 ST 真实主题 API
 // 功能：读取ST主题列表、一键切换、预览截图、分类标签、收藏、排序、批量操作
@@ -21594,7 +21616,7 @@
             '<button class="tm-btn tm-btn-outline" data-bg-manage-categories style="width:100%;text-align:left"><i class="fa-solid fa-tags"></i> 管理分类（' + state.categories.length + '个）</button>' +
             '<div data-bg-category-panel hidden><div data-bg-category-list></div><button class="tm-btn tm-btn-outline" data-bg-new-category>新建分类</button></div>' +
             buildDisclosureHtml('tm-bg-settings-display', '界面显示', 'fa-display', interfaceHtml) +
-            buildDisclosureHtml('tm-bg-settings-data', '数据管理', 'fa-database', '<div class="tm-storage-info">背景 ' + backgroundPageState.names.length + ' 张 / 分类 ' + state.categories.length + ' 个</div><div class="tm-hint" style="margin-bottom:9px">图片保存在酒馆背景文件夹，分类、收藏和绑定与管理器同步保存。</div><button class="tm-btn tm-btn-outline" data-bg-import-annotations style="width:100%;margin-bottom:9px"><i class="fa-solid fa-file-import"></i> 导入背景标注</button><button class="tm-btn tm-btn-outline" data-bg-export-annotations style="width:100%;margin-bottom:9px"><i class="fa-solid fa-file-export"></i> 导出背景标注</button><button class="tm-btn tm-btn-outline" data-bg-settings-refresh style="width:100%;margin-bottom:9px"><i class="fa-solid fa-rotate"></i> 刷新背景列表</button><button class="tm-btn tm-btn-outline" data-bg-clear-cache style="width:100%;margin-bottom:9px"><i class="fa-solid fa-broom"></i> 清理临时缩略图缓存</button><button class="tm-btn tm-btn-outline" data-bg-export-log style="width:100%"><i class="fa-solid fa-file-export"></i> 导出诊断日志 TXT</button>') + extensionHtml);
+            buildDisclosureHtml('tm-bg-settings-data', '数据管理', 'fa-database', '<div class="tm-storage-info">背景 ' + backgroundPageState.names.length + ' 张 / 分类 ' + state.categories.length + ' 个</div><div class="tm-hint" style="margin-bottom:9px">图片保存在酒馆背景文件夹，分类、收藏和绑定与管理器同步保存。</div><button class="tm-btn tm-btn-outline" data-bg-import-annotations style="width:100%;margin-bottom:9px"><i class="fa-solid fa-file-import"></i> 导入背景标注</button><button class="tm-btn tm-btn-outline" data-bg-export-annotations style="width:100%;margin-bottom:9px"><i class="fa-solid fa-file-export"></i> 导出背景标注</button><button class="tm-btn tm-btn-outline" data-bg-settings-refresh style="width:100%;margin-bottom:9px"><i class="fa-solid fa-rotate"></i> 刷新背景列表</button><button class="tm-btn tm-btn-outline" data-bg-clear-cache style="width:100%;margin-bottom:9px"><i class="fa-solid fa-broom"></i> 清理临时缩略图缓存</button>' + diagnosticsEntryHtml()) + extensionHtml);
         sheet.classList.add('tm-sheet-tall', 'tm-settings-sheet');
         sheet.querySelector('[data-bg-manage-categories]').onclick = function () {
             var panel = sheet.querySelector('[data-bg-category-panel]'); panel.hidden = !panel.hidden;
@@ -21632,7 +21654,7 @@
         sheet.querySelector('[data-bg-clear-cache]').onclick = function () { backgroundsApi.clearThumbnailCache(); toast('已释放临时缩略图缓存，原图和分类保留'); };
         sheet.querySelector('[data-bg-import-annotations]').onclick = importBackgroundAnnotations;
         sheet.querySelector('[data-bg-export-annotations]').onclick = exportBackgroundAnnotations;
-        sheet.querySelector('[data-bg-export-log]').onclick = function () { global.ThemeMgrDiagnostics.export({ themeCount: stThemeList.length, backgroundCount: backgroundPageState.names.length, page: 'backgrounds', backgroundBatchSize: 10 }); };
+        bindDiagnosticsEntry(sheet, 'backgrounds');
         renderCategories();
         sheet.querySelector('[data-bg-columns]').onchange = function (event) {
             var next = load(); next.backgroundColumns = Number(event.target.value);
@@ -25393,6 +25415,7 @@
         var dataHtml =
             '<div class="tm-storage-info">头像 ' + state.count + ' 张 / 分类 ' + state.categories + ' 个 / 系列 ' + state.series + ' 个</div>' +
             '<div class="tm-hint" id="tm-avatar-library-size" style="margin-bottom:9px">正在估算当前图库大小…</div>' +
+            '<div style="margin-bottom:9px">' + diagnosticsEntryHtml() + '</div>' +
             '<div class="tm-hint" style="margin-bottom:9px">完整备份包含头像主图、缩略图、分类整理、绑定、候选/激活、原头像显示调整和来源意图；不包含酒馆 Character/Persona 原图、其他美化设置或运行时缓存。</div>' +
             '<button class="tm-btn tm-btn-safe" id="tm-avatar-create-backup" style="width:100%;margin-bottom:9px"' + (backupDisabled ? ' disabled' : '') + '><i class="fa-solid fa-box-archive"></i> 创建完整备份</button>' +
             (recoveryPending
@@ -25405,6 +25428,7 @@
         var extensionHtml = '<div class="tm-update-panel' + (updateState.phase === 'ready' && updateState.available ? ' has-update' : '') + '"><div class="tm-update-panel-head"><div><strong>美化管理 v' + esc(TM_VERSION) + '</strong><span class="tm-update-status">' + esc(updateView.status) + '</span></div><button type="button" class="tm-btn tm-btn-outline tm-update-action" id="tm-avatar-update-action" data-update-mode="' + esc(updateView.mode) + '"' + (updateView.disabled ? ' disabled' : '') + '><i class="fa-solid ' + (updateView.mode === 'update' ? 'fa-download' : 'fa-rotate') + '"></i> ' + esc(updateView.action) + '</button></div><div class="tm-update-detail"' + (updateView.detail ? '' : ' hidden') + '>' + esc(updateView.detail) + '</div><div class="tm-plugin-credit"><span>作者：温水</span><span>二改作者：Meoroll / 绒兔声</span><span>发布于旅程</span></div></div>';
         var sheet = createSheet(['<div class="tm-sheet-title"><i class="fa-solid fa-sliders"></i>设置</div>', organizeHtml, buildDisclosureHtml('tm-avatar-settings-interface', '界面显示', 'fa-display', interfaceHtml), buildDisclosureHtml('tm-avatar-settings-data', '数据管理', 'fa-database', dataHtml), extensionHtml].join(''));
         sheet.classList.add('tm-sheet-tall', 'tm-settings-sheet');
+        bindDiagnosticsEntry(sheet, 'avatars');
         sheet.querySelector('#tm-avatar-follow-appearance').addEventListener('change', function () { var next = load(); next.followThemeAppearance = this.checked; save(next); syncManagerAppearance(); });
         sheet.querySelector('#tm-avatar-disable-chat-lightbox').addEventListener('change', function () { var next = load(); next.disableChatAvatarLightbox = this.checked; save(next); });
         sheet.querySelector('#tm-avatar-auto-hide-header').addEventListener('change', function () { var next = load(); next.autoHideHeader = this.checked; save(next); syncManagerAppearance(); });
@@ -25649,6 +25673,125 @@
         input.click();
     }
 
+    function diagnosticsEntryHtml() {
+        return '<button type="button" class="tm-btn tm-btn-outline" data-tm-open-diagnostics style="width:100%"><i class="fa-solid fa-file-lines" aria-hidden="true"></i> 诊断日志</button>';
+    }
+
+    function bindDiagnosticsEntry(sheet, page) {
+        var button = sheet.querySelector('[data-tm-open-diagnostics]');
+        button.onclick = function () { openDiagnosticsSheet(page, button); };
+    }
+
+    function avatarDiagnosticsStatus() {
+        if (!avatarCoordinator) return null;
+        var state = avatarCoordinator.getState();
+        var labels = { idle: '未初始化', probing: '正在检查', 'local-ready': '使用本地头像库', 'remote-ready': '使用后端头像库', blocked: '头像库访问受阻', conflict: '检测到头像库冲突，已停止自动接管' };
+        if (!Object.prototype.hasOwnProperty.call(labels, state.phase)) return null;
+        var label = state.phase === 'remote-ready' && state.offline ? '使用离线头像缓存（只读）' : labels[state.phase];
+        var reasons = { 'both-present': '本地和后端均有头像数据', 'dataset-id-conflict': '本地记录与后端头像库不匹配', 'remote-became-empty': '后端头像库变为空', 'revision-conflict': '后端头像库版本冲突', 'recovery-incomplete': '头像恢复尚未完成' };
+        if (Object.prototype.hasOwnProperty.call(reasons, state.reason)) label += '：' + reasons[state.reason];
+        return label;
+    }
+
+    function exportDiagnostics(page) {
+        var summary = { themeCount: stThemeList.length, backgroundCount: backgroundPageState.names.length, page: page, serverStorage: getServerMode(), backgroundBatchSize: 10 };
+        var avatarStatus = avatarDiagnosticsStatus();
+        if (avatarStatus) summary.avatarStorage = avatarStatus;
+        return Promise.resolve().then(function () {
+            return storageApi.collectDiagnostics();
+        }).then(function (diagnostic) {
+            if (diagnostic) summary.storage = { localWritesAuthorized: diagnostic.localWritesAuthorized, localState: diagnostic.localState, localRevision: diagnostic.localRevision, lastAckRevision: diagnostic.lastAckRevision, pendingServerSync: diagnostic.pendingServerSync, storageEstimate: diagnostic.storageEstimate, storageMode: diagnostic.storageMode };
+        }).catch(function () { /* An optional summary must not block export. */ }).then(function () {
+            global.ThemeMgrDiagnostics.export(summary);
+        });
+    }
+
+    function openDiagnosticsSheet(page, trigger) {
+        var api = global.ThemeMgrDiagnostics;
+        var sheet = createSheet(
+            '<div class="tm-sheet-title tm-edit-sheet-title"><span id="tm-log-title"><i class="fa-solid fa-file-lines" aria-hidden="true"></i> 诊断日志</span><button type="button" class="tm-btn tm-btn-outline" data-log-close>关闭</button></div>' +
+            '<div class="tm-hint">预览本次及上次运行保留的记录。反馈问题时，请导出 TXT（含可读取的历史错误与警告），并在分享前检查内容。</div>' +
+            '<div class="tm-log-toolbar"><button type="button" class="tm-btn tm-btn-safe" id="tm-export-diagnostics">导出 TXT</button><button type="button" class="tm-btn tm-btn-outline" data-log-refresh>刷新预览</button></div>' +
+            buildDisclosureHtml('tm-log-cleanup', '日志清理', 'fa-broom',
+                '<div class="tm-hint">此处只清日志，不影响头像、美化或背景。清空全部日志前请先导出 TXT。</div>' +
+                '<div class="tm-log-toolbar"><button type="button" class="tm-btn tm-btn-outline" id="tm-clear-success-logs">清理成功日志</button><button type="button" class="tm-btn tm-btn-danger" id="tm-clear-all-logs">清空全部日志</button></div>') +
+            '<div class="tm-log-toolbar"><label for="tm-log-filter">级别</label><select id="tm-log-filter"><option value="issues">错误与警告</option><option value="error">仅错误</option><option value="all">全部级别</option></select></div>' +
+            '<div class="tm-log-status tm-hint" data-log-status role="status"></div><ol class="tm-log-list" data-log-list aria-label="日志预览"></ol>');
+        sheet.classList.add('tm-sheet-tall', 'tm-diagnostics-sheet');
+        var panel = sheet.querySelector('.tm-sheet');
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-labelledby', 'tm-log-title');
+        var close = sheet.querySelector('[data-log-close]');
+        var filter = sheet.querySelector('#tm-log-filter');
+        var status = sheet.querySelector('[data-log-status]');
+        var list = sheet.querySelector('[data-log-list]');
+        var exportButton = sheet.querySelector('#tm-export-diagnostics');
+        function refresh() {
+            var preview = api.getPreview(filter.value);
+            var notes = [preview.matches ? '显示 ' + preview.rows.length + ' / ' + preview.matches + ' 条（最多 ' + preview.cap + ' 条）' : '当前筛选没有可预览的记录'];
+            if (preview.dropped) notes.push('有 ' + preview.dropped + ' 条记录已移出运行窗口；归档错误与警告请查看 TXT');
+            if (preview.missed) notes.push('存储受限，另有 ' + preview.missed + ' 条错误仅计数');
+            if (preview.protectedStorage) notes.push('旧日志已保留，但无法完整读取；请先导出，不要清空');
+            else if (preview.storageIssue) notes.push('日志存储异常，部分记录可能仅在内存；请尽快导出');
+            if (page === 'avatars') {
+                var avatarStatus = avatarDiagnosticsStatus();
+                if (avatarStatus) notes.push('头像库：' + avatarStatus);
+            }
+            status.textContent = notes.join('。') + '。';
+            var fragment = document.createDocumentFragment(), levels = { E: '错误', W: '警告', I: '信息', D: '调试' };
+            preview.rows.forEach(function (row) {
+                var item = document.createElement('li'), meta = document.createElement('div'), title = document.createElement('strong');
+                item.className = 'tm-log-row'; item.dataset.level = row.level;
+                meta.className = 'tm-log-meta tm-hint';
+                meta.textContent = row.run + ' · ' + row.time + ' · ' + (levels[row.level] || '信息') + ' · ' + row.module;
+                title.textContent = row.message + (row.repeat > 1 ? '（重复 ' + row.repeat + ' 次）' : '');
+                item.appendChild(meta); item.appendChild(title);
+                if (row.details) {
+                    var details = document.createElement('details'), label = document.createElement('summary'), body = document.createElement('div');
+                    label.textContent = '详情'; body.className = 'tm-log-detail'; body.textContent = row.details;
+                    details.appendChild(label); details.appendChild(body); item.appendChild(details);
+                }
+                fragment.appendChild(item);
+            });
+            list.textContent = ''; list.appendChild(fragment);
+        }
+        function dismiss() {
+            if (closeSheet(sheet) && trigger && trigger.isConnected) trigger.focus();
+        }
+        close.onclick = dismiss;
+        sheet.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); event.stopPropagation(); dismiss(); }
+        });
+        sheet.querySelector('[data-log-refresh]').onclick = refresh;
+        filter.onchange = refresh;
+        exportButton.onclick = function () {
+            exportButton.disabled = true;
+            return exportDiagnostics(page).catch(function () {
+                toast('日志导出失败，请重试', true);
+            }).finally(function () { exportButton.disabled = false; if (sheet.isConnected) refresh(); });
+        };
+        sheet.querySelector('#tm-clear-success-logs').onclick = function () {
+            var count = api.getSuccessCount();
+            if (!count) { toast('没有可清理的成功日志'); return; }
+            var value = global.prompt('要清理多少条成功日志？当前共有 ' + count + ' 条', String(count));
+            if (value === null) return;
+            if (!/^\d+$/.test(value.trim()) || Number(value) < 1 || Number(value) > count) {
+                toast('请输入 1 到 ' + count + ' 之间的整数', true); return;
+            }
+            toast('已清理 ' + api.clearSuccessful(Number(value)) + ' 条成功日志');
+            refresh();
+        };
+        sheet.querySelector('#tm-clear-all-logs').onclick = function () {
+            var result = api.clearAll();
+            if (result.cleared) toast('历史日志已清空');
+            else if (result.error) toast('日志未能全部清空，请先导出后重试', true);
+            if (!result.cancelled) refresh();
+        };
+        refresh();
+        close.focus();
+        return sheet;
+    }
+
     function openSettingsSheet() {
         if (lastAppPage === 'backgrounds') return openBackgroundSettingsSheet();
         if (lastAppPage === 'avatars') return openAvatarSettingsSheet();
@@ -25699,7 +25842,7 @@
             '<div class="tm-field"><label>系列排列顺序</label><select id="tm-series-order-mode"><option value="current"' + (d.seriesOrderMode === 'current' ? ' selected' : '') + '>保持现状</option><option value="series-first"' + (d.seriesOrderMode === 'series-first' ? ' selected' : '') + '>系列在上，单个美化在下</option><option value="single-first"' + (d.seriesOrderMode === 'single-first' ? ' selected' : '') + '>单个美化在上，系列在下</option></select><div class="tm-hint">只调整当前分类页面的显示顺序，不改变系列成员和分类数据。</div></div>' +
             '<div class="tm-row-inline"><label>显示使用次数</label><input type="checkbox" class="tm-chk" id="tm-show-freq" ' + (d.showFreq !== false ? 'checked' : '') + ' /></div>';
         var otherSettingsHtml =
-            '<div class="tm-field"><button type="button" class="tm-btn tm-btn-outline" id="tm-export-diagnostics"><i class="fa-solid fa-file-export"></i> 导出 TXT 日志</button><button type="button" class="tm-btn tm-btn-outline" id="tm-clear-success-logs" style="margin-top:8px"><i class="fa-solid fa-broom"></i> 清理成功日志</button><button type="button" class="tm-btn tm-btn-danger" id="tm-clear-all-logs" style="margin-top:8px">清空全部日志（包含错误）</button><div class="tm-hint">TXT 日志按时间、级别和操作记录，包含上次与本次运行。普通运行窗口每次最多 400 条 / 96000 字符；已收录错误与警告单独保留，不会随窗口轮换删除；存储不可写且内存已满时，新错误只计数。可清理成功记录；清空全部日志会包含错误，请先导出交由开发者排查 bug。存储空间不足时请及时导出。</div></div>' +
+            '<div class="tm-field">' + diagnosticsEntryHtml() + '</div>' +
             '<div class="tm-row-inline"><label class="tm-setting-copy"><span>启用头像管理</span><small>开启后可从左上角切换到头像管理，使用头像库、绑定与原头像调整；关闭后同时停用聊天头像替换</small></label><input type="checkbox" class="tm-chk" id="tm-avatar-manager-enabled" ' + (d.avatarManagerEnabled !== false ? 'checked' : '') + ' /></div>' +
             '<div class="tm-row-inline"><label class="tm-setting-copy"><span>启用背景管理</span><small>开启后提供背景管理页面、分类、收藏和上传；停用时保留已有绑定与标注，不删除任何数据</small></label><input type="checkbox" class="tm-chk" id="tm-background-manager-enabled" ' + (d.backgroundManagerEnabled !== false ? 'checked' : '') + ' /></div>' +
             '<div class="tm-field"><label>绑定通用背景</label><button type="button" class="tm-bg-bind-card" id="tm-common-background">' +
@@ -25770,25 +25913,7 @@
         sheet.classList.add('tm-sheet-tall', 'tm-settings-sheet');
         sheet.querySelector('#tm-imp-migration').onclick = chooseThemeManagerMigrationZip;
         sheet.querySelector('#tm-exp-migration').onclick = function () { exportThemeManagerMigrationZip().catch(function (error) { (typeof window !== 'undefined' && window.ThemeMgrLogger || console).error('[美化管理] 迁移包导出失败:', error); toast('迁移包导出失败：' + error.message, true); }); };
-        sheet.querySelector('#tm-clear-all-logs').onclick = function () {
-            var result = global.ThemeMgrDiagnostics.clearAll();
-            if (result.cleared) toast('全部日志已清空');
-            else if (result.error) toast('日志未能全部清空，请先导出后重试', true);
-        };
-        sheet.querySelector('#tm-clear-success-logs').onclick = function () {
-            var count = global.ThemeMgrDiagnostics.getSuccessCount();
-            if (!count) { toast('没有可清理的成功日志'); return; }
-            var value = global.prompt('要清理多少条成功日志？当前共有 ' + count + ' 条', String(count));
-            var removed = global.ThemeMgrDiagnostics.clearSuccessful(value);
-            toast('已清理 ' + removed + ' 条成功日志');
-        };
-        sheet.querySelector('#tm-export-diagnostics').onclick = function () {
-            var summary = { themeCount: stThemeList.length, backgroundCount: backgroundPageState.names.length, page: lastAppPage, serverStorage: getServerMode(), backgroundBatchSize: 10 };
-            Promise.resolve(storageApi.collectDiagnostics()).then(function (diagnostic) {
-                summary.storage = { localWritesAuthorized: diagnostic.localWritesAuthorized, localState: diagnostic.localState, localRevision: diagnostic.localRevision, lastAckRevision: diagnostic.lastAckRevision, pendingServerSync: diagnostic.pendingServerSync, storageEstimate: diagnostic.storageEstimate, storageMode: diagnostic.storageMode };
-                global.ThemeMgrDiagnostics.export(summary);
-            }).catch(function () { global.ThemeMgrDiagnostics.export(summary); });
-        };
+        bindDiagnosticsEntry(sheet, 'themes');
 
         syncExtensionUpdatePanel();
 
