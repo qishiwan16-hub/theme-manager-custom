@@ -730,7 +730,7 @@
 
         function getSettingsInventory(options) {
             options = options || {};
-            (function () {
+            return (function () {
                 var requester = typeof options.requester === 'function' ? options.requester : global.fetch;
                 function readLightweightInventory() {
                     return requester('/api/plugins/theme-manager-custom/themes', {
