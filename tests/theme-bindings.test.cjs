@@ -97,6 +97,16 @@ function fixtures() {
 const script = (h, id) => h.trees()[1].scripts.find(item => item.id === id);
 const themeData = () => ({ themeMeta: { A: { scriptBinding: binding('a', 'already-on') }, B: { scriptBinding: binding('a', 'b') }, none: {} } });
 
+test('verified batch import does not replace the full theme runtime inventory', () => {
+    const transferModule = source.slice(source.indexOf('function importVerified(themes)'), source.indexOf('return {\n            inspectFingerprints'));
+    assert.match(transferModule, /runtime\.remember\(saved\.theme\)/);
+    assert.doesNotMatch(transferModule, /runtime\.replaceInventory\(savedBatch\.themes/);
+    const batchImport = source.slice(source.indexOf('function importThemeObjects('));
+    assert.match(batchImport, /var mergedThemeNames = stThemeList\.slice\(\)/);
+    assert.match(batchImport, /themeRuntime\.remember\(theme\)/);
+    assert.doesNotMatch(batchImport, /themeRuntime\.replaceInventory\(outcome\.themes/);
+});
+
 test('legacy background migrates; order, uniqueness and explicit default survive normalization', () => {
     const { ns } = harness();
     assert.deepEqual(clone(ns.themeAssets.normalize({ backgroundName: 'old.png' })).backgroundNames, ['old.png']);

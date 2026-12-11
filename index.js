@@ -3126,11 +3126,8 @@
                     verifyReason: 'theme-manager-import-batch-verify',
                     rollbackVerifyReason: 'theme-manager-import-batch-rollback-verify',
                 })).then(function (savedBatch) {
-                    if (typeof runtime.replaceInventory === 'function') {
-                        runtime.replaceInventory(savedBatch.themes || []);
-                    }
                     var results = savedBatch.results.map(function (saved, index) {
-                        if (typeof runtime.replaceInventory !== 'function') runtime.remember(saved.theme);
+                        if (typeof runtime.remember === 'function') runtime.remember(saved.theme);
                         runtime.hydrate(saved.theme);
                         return {
                             ok: true,
@@ -19809,10 +19806,15 @@
                 var failed = results.filter(function (res) { return !res.ok; });
 
                 if (Array.isArray(outcome.themes)) {
-                    themeRuntime.replaceInventory(outcome.themes);
-                    setThemeList(outcome.themes.filter(function (theme) {
-                        return theme && typeof theme.name === 'string' && theme.name.trim();
-                    }).map(function (theme) { return theme.name; }), true);
+                    outcome.themes.forEach(function (theme) {
+                        if (theme && theme.name) themeRuntime.remember(theme);
+                    });
+                    var mergedThemeNames = stThemeList.slice();
+                    outcome.themes.forEach(function (theme) {
+                        var name = theme && typeof theme.name === 'string' ? theme.name.trim() : '';
+                        if (name && mergedThemeNames.indexOf(name) === -1) mergedThemeNames.push(name);
+                    });
+                    setThemeList(mergedThemeNames, stThemeListReliable);
                 }
 
                 successful.forEach(function (res) {
