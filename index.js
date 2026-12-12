@@ -15172,7 +15172,7 @@
             });
         }
         function createSeriesFromSelection() { var state = data(), sorted = assets.slice().sort(function (a, b) { return library.compareAssets(state, a, b, library.ensureState(state).sortMode); }), ids = sorted.filter(function (asset) { return batchSelected.has(asset.id); }).map(function (asset) { return asset.id; }); if (!ids.length) { toast('请先选择头像', true); return; } if (ids.length === 1) { openJoinSeriesSheet(ids[0]); return; } if (ids.some(function (id) { return !!library.findSeries(state, id); })) { toast('所选头像中已有系列成员，请先移出原系列', true); return; } var sheet = createSheet('<div class="tm-sheet-title"><i class="fa-solid fa-layer-group"></i>创建头像系列</div><div class="tm-field"><label>系列名称</label><input type="text" data-avatar-new-series maxlength="80" placeholder="例如：情侣头像"></div><div class="tm-hint">成员顺序按当前显示顺序保存，之后可在系列管理中调整。</div><div class="tm-edit-foot"><button class="tm-btn tm-btn-outline" data-avatar-series-cancel>取消</button><button class="tm-btn tm-btn-safe" data-avatar-series-create>创建系列</button></div>'); sheet.querySelector('[data-avatar-series-cancel]').addEventListener('click', function () { closeSheet(sheet); }); sheet.querySelector('[data-avatar-series-create]').addEventListener('click', function () { var name = sheet.querySelector('[data-avatar-new-series]').value.trim(), next = data(), result = library.createSeries(next, name, ids); if (!result.ok) { toast(name ? '无法创建系列' : '请输入系列名称', true); return; } persist(next, '已创建系列').then(function () { closeSheet(sheet); batchSelected.clear(); batchMode = false; render(); }); }); }
-        function applyBatchCategory() { if (!batchSelected.size) { toast('请先选择头像', true); return; } openCategoryPicker({ categories: library.ensureState(data()).categories, allowClear: true, title: '批量设置分类', onSelect: function (value) { var state = data(); batchSelected.forEach(function (id) { library.ensureMeta(state, id).category = value; }); persist(state, '已批量更新分类').then(render); } }); }
+        function applyBatchCategory() { if (!batchSelected.size) { toast('请先选择头像', true); return; } openCategoryPicker({ categories: library.ensureState(data()).categories, allowClear: true, allowCreate: true, getCategories: function () { return library.ensureState(data()).categories; }, isReservedCategoryName: library.isReservedCategoryName, title: '批量设置分类', onCreate: function (name) { var state = data(); var categories = library.ensureState(state).categories; if (categories.indexOf(name) !== -1) { toast('分类已存在，请直接选择', true); return; } categories.push(name); batchSelected.forEach(function (id) { library.ensureMeta(state, id).category = name; }); persist(state, '已新建分类并批量移动头像').then(render); }, onSelect: function (value) { var state = data(); batchSelected.forEach(function (id) { library.ensureMeta(state, id).category = value; }); persist(state, '已批量更新分类').then(render); } }); }
         function applyBatchTags() { if (!batchSelected.size) { toast('请先选择头像', true); return; } openTagPicker({ knownTags: library.listTags(data()), requireSelection: true, title: '批量添加标签', onApply: function (values) { var state = data(); batchSelected.forEach(function (id) { var meta = library.ensureMeta(state, id); meta.tags = Array.from(new Set(meta.tags.concat(values))); }); persist(state, '已批量添加标签').then(render); } }); }
         function handleClick(event) { var native = event.target.closest('[data-avatar-action="native"]'); if (native) { openNativeMenu(); return; } var manage = event.target.closest('[data-avatar-series-manage]'); if (manage) { event.stopPropagation(); openSeriesManageSheet(manage.dataset.avatarSeriesManage); return; } var toggle = event.target.closest('[data-avatar-series-toggle]'); if (toggle) { event.stopPropagation(); toggleSeriesExpanded(toggle); return; } var cat = event.target.closest('[data-avatar-category]'); if (cat) { category = cat.dataset.avatarCategory; render(); return; } var sort = event.target.closest('[data-avatar-sort]'); if (sort) { var state = data(); library.ensureState(state).sortMode = sort.dataset.avatarSort; persist(state).then(render); return; } var batch = event.target.closest('[data-avatar-batch]'); if (batch) { var action = batch.dataset.avatarBatch; if (batchDeleting || exporting) return; if (action === 'all') matchingAssets(data()).forEach(function (asset) { batchSelected.add(asset.id); }); else if (action === 'none') batchSelected.clear(); else if (action === 'exit') { setBatchMode(false); return; } else if (action === 'category') { applyBatchCategory(); return; } else if (action === 'tags') { applyBatchTags(); return; } else if (action === 'series') { createSeriesFromSelection(); return; } else if (action === 'export') { exportBatchSelection().catch(function () {}); return; } else if (action === 'delete') { deleteBatchSelection(); return; } syncRenderedBatchCards(); return; } var card = event.target.closest('.tm-avatar-page-card'); if (!card || !root.contains(card)) return; var id = card.dataset.avatarId; if (batchMode) { if (batchDeleting || exporting) return; if (batchSelected.has(id)) batchSelected.delete(id); else batchSelected.add(id); syncBatchCard(card); updateBatchCount(); } else openAssetMenu(id).catch(function (error) { setNotice(error.message || '头像操作无法打开', 'error'); }); }
         function handleKeydown(event) { if (event.key !== 'Enter' && event.key !== ' ') return; var target = event.target.closest('.tm-avatar-page-card,.tm-avatar-native-slot'); if (!target) return; event.preventDefault(); target.click(); }
@@ -21670,15 +21670,30 @@
         var sheet = createSheet('<div class="tm-sheet-title">整理 ' + names.length + ' 张背景</div><div class="tm-bg-library-actions">' +
             '<button class="tm-btn" data-star>全部收藏</button><label>移入分类<select data-category><option value="">未分类</option>' +
             state.categories.map(function (name) { return '<option value="' + esc(name) + '">' + esc(name) + '</option>'; }).join('') +
-            '</select></label><button class="tm-btn" data-assign>保存分类</button></div>');
+            '<option value="__new__">+ 新建分类…</option></select></label><div data-bg-new-category-wrap hidden><input type="text" data-bg-new-category maxlength="80" placeholder="新分类名称"></div><button class="tm-btn" data-assign>保存分类</button></div>');
         function update(change) {
             editBackgroundLibrary(function (current) { names.forEach(function (name) {
                 current.meta[name] = Object.assign({}, current.meta[name]); change(current.meta[name]);
             }); }).then(function () { closeSheet(sheet); }).catch(function () { toast('保存失败', true); });
         }
+        var categorySelect = sheet.querySelector('[data-category]');
+        var newCategoryWrap = sheet.querySelector('[data-bg-new-category-wrap]');
+        categorySelect.onchange = function () { newCategoryWrap.hidden = categorySelect.value !== '__new__'; };
         sheet.querySelector('[data-star]').onclick = function () { update(function (meta) { meta.starred = true; }); };
         sheet.querySelector('[data-assign]').onclick = function () {
-            var category = sheet.querySelector('[data-category]').value;
+            var category = categorySelect.value;
+            if (category === '__new__') {
+                category = sheet.querySelector('[data-bg-new-category]').value.trim();
+                if (!category) { toast('请输入分类名称', true); return; }
+                if (/^__.*__$/.test(category)) { toast('请使用其他分类名称', true); return; }
+                if (backgroundLibraryData().categories.indexOf(category) !== -1) { toast('分类已存在，请直接选择', true); return; }
+                var newName = category;
+                editBackgroundLibrary(function (current) {
+                    current.categories.push(newName);
+                    names.forEach(function (name) { current.meta[name] = Object.assign({}, current.meta[name], { category: newName }); });
+                }).then(function () { closeSheet(sheet); }).catch(function () { toast('分类保存失败，请重试', true); });
+                return;
+            }
             update(function (meta) { meta.category = category; });
         };
     }
@@ -22556,11 +22571,12 @@
                 '<span><i class="fa-solid fa-folder"></i><strong>' + esc(category) + '</strong></span>' +
                 (active ? '<i class="fa-solid fa-check"></i>' : '<i class="fa-solid fa-chevron-right"></i>') + '</button>';
         }).join('');
-        if (!rows) rows = '<div class="tm-picker-empty">还没有分类，请先到设置中的分类管理添加</div>';
+        if (!rows) rows = '<div class="tm-picker-empty">' + (options.allowCreate ? '还没有分类，可在下方新建' : '还没有分类，请先到设置中的分类管理添加') + '</div>';
         var sheet = createSheet([
             '<div class="tm-sheet-title"><i class="fa-solid fa-folder"></i>' + esc(options.title || '选择分类') + '</div>',
             options.hint ? '<div class="tm-hint tm-picker-hint">' + esc(options.hint) + '</div>' : '',
             '<div class="tm-picker-list">' + rows + '</div>',
+            options.allowCreate ? '<div class="tm-picker-create"><input type="text" id="tm-category-picker-new" maxlength="40" placeholder="新分类名称…" /><button type="button" class="tm-btn tm-btn-safe" id="tm-category-picker-create"><i class="fa-solid fa-plus"></i> 新建并选择</button></div>' : '',
             options.allowClear ? '<div class="tm-picker-danger-zone"><button type="button" class="tm-btn tm-btn-outline tm-picker-clear" id="tm-category-picker-clear"><i class="fa-solid fa-eraser"></i> 设为无分类</button></div>' : '',
             '<div class="tm-edit-foot"><button type="button" class="tm-btn tm-btn-outline" id="tm-category-picker-cancel">取消</button></div>',
         ].join(''));
@@ -22569,6 +22585,18 @@
                 closeSheet(sheet);
                 if (typeof options.onSelect === 'function') options.onSelect(button.dataset.pickerCategory || '');
             });
+        });
+        var createButton = sheet.querySelector('#tm-category-picker-create');
+        if (createButton) createButton.addEventListener('click', function () {
+            var input = sheet.querySelector('#tm-category-picker-new');
+            var name = input.value.trim();
+            if (!name) { toast('请输入分类名称', true); input.focus(); return; }
+            if ((options.isReservedCategoryName || metadataApi.isReservedCategoryName)(name)) { toast('该名称为内部保留名称，请使用其他分类名', true); input.focus(); return; }
+            var currentCategories = options.getCategories ? options.getCategories() : (load().categories || []);
+            if (currentCategories.indexOf(name) !== -1) { toast('分类已存在，请直接选择', true); input.focus(); return; }
+            closeSheet(sheet);
+            if (typeof options.onCreate === 'function') options.onCreate(name);
+            else if (typeof options.onSelect === 'function') options.onSelect(name);
         });
         var clearButton = sheet.querySelector('#tm-category-picker-clear');
         if (clearButton) clearButton.addEventListener('click', function () {
@@ -23368,46 +23396,54 @@
             var bcatBtn = batchRoot.querySelector('#tm-batch-cat');
             if (bcatBtn) bcatBtn.addEventListener('click', function () {
                 if (batchSelected.size === 0) { toast('请先选择主题', true); return; }
-                var dd = load(); var cats = dd.categories || [];
-                if (cats.length === 0) { toast('还没有分类，请先在设置中添加', true); return; }
                 openCategoryPicker({
                     title: '选择分类',
                     hint: '为已选 ' + batchSelected.size + ' 个美化设置分类',
-                    onSelect: function (category) {
-                        var currentData = load();
-                        var selectedItems = getBatchSelectedKeys().map(function (key) { return getLogicalItem(key, currentData); }).filter(Boolean);
-                        var selectedKeys = new Set();
-                        selectedItems.forEach(function (item) { selectedKeys.add(item.key); });
-                        var selectedGroups = Object.create(null);
-                        selectedItems.forEach(function (item) {
-                            var group = getSeriesForItem(currentData, item);
-                            if (group) selectedGroups[group.id] = group;
-                        });
-                        var incompleteGroup = '';
-                        getLogicalItems(currentData).some(function (item) {
-                            var owner = getSeriesForItem(currentData, item);
-                            if (!owner || !selectedGroups[owner.id] || selectedKeys.has(item.key)) return false;
-                            incompleteGroup = owner.id;
-                            return true;
-                        });
-                        if (incompleteGroup) {
-                            toast('系列需要整组调整分类：请选中该系列全部成员，或点击系列标题修改展示分类', true);
-                            return;
-                        }
-                        selectedItems.forEach(function (item) {
-                            if (!getSeriesForItem(currentData, item)) getItemMetaForWrite(currentData, item).category = category;
-                        });
-                        Object.keys(selectedGroups).forEach(function (seriesId) {
-                            seriesApi.setSeriesCategory(currentData, seriesId, category);
-                        });
-                        save(currentData);
-                        toast('✅ 已将所选美化' + (Object.keys(selectedGroups).length ? '及系列' : '') + '移到「' + category + '」');
-                        batchSelected.clear();
-                        renderCatbar();
-                        renderGrid();
+                    allowCreate: true,
+                    onCreate: function (category) {
+                        applyBatchThemeCategory(load(), category, true);
                     },
+                    onSelect: function (category) { applyBatchThemeCategory(load(), category); },
                 });
             });
+
+            function applyBatchThemeCategory(currentData, category, createCategory) {
+                var selectedItems = getBatchSelectedKeys().map(function (key) { return getLogicalItem(key, currentData); }).filter(Boolean);
+                var selectedKeys = new Set();
+                selectedItems.forEach(function (item) { selectedKeys.add(item.key); });
+                var selectedGroups = Object.create(null);
+                selectedItems.forEach(function (item) {
+                    var group = getSeriesForItem(currentData, item);
+                    if (group) selectedGroups[group.id] = group;
+                });
+                var incompleteGroup = '';
+                getLogicalItems(currentData).some(function (item) {
+                    var owner = getSeriesForItem(currentData, item);
+                    if (!owner || !selectedGroups[owner.id] || selectedKeys.has(item.key)) return false;
+                    incompleteGroup = owner.id;
+                    return true;
+                });
+                if (incompleteGroup) {
+                    toast('系列需要整组调整分类：请选中该系列全部成员，或点击系列标题修改展示分类', true);
+                    return;
+                }
+                if (createCategory) {
+                    currentData.categories = currentData.categories || [];
+                    if (currentData.categories.indexOf(category) !== -1) { toast('分类已存在，请直接选择', true); return; }
+                    currentData.categories.push(category);
+                }
+                selectedItems.forEach(function (item) {
+                    if (!getSeriesForItem(currentData, item)) getItemMetaForWrite(currentData, item).category = category;
+                });
+                Object.keys(selectedGroups).forEach(function (seriesId) {
+                    seriesApi.setSeriesCategory(currentData, seriesId, category);
+                });
+                save(currentData);
+                toast('✅ 已将所选美化' + (Object.keys(selectedGroups).length ? '及系列' : '') + '移到「' + category + '」');
+                batchSelected.clear();
+                renderCatbar();
+                renderGrid();
+            }
 
             var bstarBtn = batchRoot.querySelector('#tm-batch-star');
             if (bstarBtn) bstarBtn.addEventListener('click', function () {
