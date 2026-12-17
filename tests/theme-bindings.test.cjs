@@ -95,7 +95,7 @@ function fixtures() {
     }];
 }
 const script = (h, id) => h.trees()[1].scripts.find(item => item.id === id);
-const themeData = () => ({ themeMeta: { A: { scriptBinding: binding('a', 'already-on') }, B: { scriptBinding: binding('a', 'b') }, none: {} } });
+const themeData = () => ({ themeMeta: { A: { scriptBinding: binding('a', 'already-on') }, B: { scriptBinding: binding('b') }, none: {} } });
 
 test('verified batch import does not replace the full theme runtime inventory', () => {
     const transferModule = source.slice(source.indexOf('function importVerified(themes)'), source.indexOf('return {\n            inspectFingerprints'));
@@ -173,28 +173,52 @@ test('background editor appends uniquely, changes the default and falls back aft
     click({ remove: '0' }); assert.equal(meta.backgroundName, ''); assert.equal(changes, 4);
 });
 
-test('switching enables bound scripts, keeps shared scripts on, and restores original states', async () => {
+test('switching enables only current managed bindings and disables prior managed scripts', async () => {
     const original = fixtures(), h = harness({ trees: original, data: themeData() });
-    await h.api.sync('A'); assert.equal(h.trees()[1].enabled, true); assert.equal(script(h, 'a').enabled, true);
+    await h.api.sync('A'); assert.equal(h.trees()[1].enabled, false); assert.equal(script(h, 'a').enabled, true);
     assert.equal(script(h, 'b').enabled, false); assert.equal(script(h, 'already-on').enabled, true);
-    await h.api.sync('B'); assert.equal(script(h, 'a').enabled, true); assert.equal(script(h, 'b').enabled, true);
-    await h.api.sync('none'); assert.deepEqual(h.trees(), original);
+    await h.api.sync('B'); assert.equal(script(h, 'a').enabled, false); assert.equal(script(h, 'b').enabled, true);
+    await h.api.sync('none'); assert.equal(h.trees()[1].enabled, false); assert.equal(script(h, 'a').enabled, false);
+    assert.equal(script(h, 'b').enabled, false); assert.equal(script(h, 'already-on').enabled, false); assert.equal(script(h, 'other').enabled, false);
     assert.ok(h.logs.some(item => item.details.status === 'enabled-state-only'));
 });
 
-test('manual disabled states are protected for both previously-on and manager-enabled scripts', async () => {
-    const h = harness({ trees: fixtures(), data: themeData() }); await h.api.sync('A');
-    script(h, 'a').enabled = false; script(h, 'already-on').enabled = false;
-    await h.tick(); await h.api.sync('A');
-    assert.equal(script(h, 'a').enabled, false); assert.equal(script(h, 'already-on').enabled, false);
-    await h.api.sync('none'); assert.equal(script(h, 'already-on').enabled, false);
-    await h.api.sync('A'); assert.equal(script(h, 'a').enabled, true); // New entry can take ownership again.
+test('initial selection without bindings disables every managed script only', async () => {
+    const h = harness({ trees: fixtures(), data: themeData() });
+    script(h, 'b').enabled = true; script(h, 'other').enabled = true;
+    await h.api.sync('none');
+    assert.equal(script(h, 'a').enabled, false); assert.equal(script(h, 'b').enabled, false);
+    assert.equal(script(h, 'already-on').enabled, false); assert.equal(script(h, 'other').enabled, true);
 });
 
-test('enabling an unbound script manually protects the folder from being restored off', async () => {
+test('switching scripts never changes the folder or unrelated child states', async () => {
+    const original = fixtures(), h = harness({ trees: original, data: themeData() });
+    await h.api.sync('A');
+    assert.equal(h.trees()[1].enabled, false);
+    assert.equal(script(h, 'a').enabled, true);
+    assert.equal(script(h, 'already-on').enabled, true);
+    await h.api.sync('none');
+    assert.equal(h.trees()[1].enabled, false);
+    assert.equal(script(h, 'a').enabled, false);
+    assert.equal(script(h, 'b').enabled, false);
+    assert.equal(script(h, 'already-on').enabled, false);
+    assert.equal(script(h, 'other').enabled, false);
+});
+
+test('managed scripts follow theme selection while unmanaged manual state is preserved', async () => {
+    const h = harness({ trees: fixtures(), data: themeData() }); await h.api.sync('A');
+    script(h, 'a').enabled = false; script(h, 'already-on').enabled = false; script(h, 'other').enabled = true;
+    await h.tick(); await h.api.sync('A');
+    assert.equal(script(h, 'a').enabled, true); assert.equal(script(h, 'already-on').enabled, true); assert.equal(script(h, 'other').enabled, true);
+    await h.api.sync('none'); assert.equal(script(h, 'already-on').enabled, false);
+    script(h, 'other').enabled = true; await h.tick(); await h.api.sync('A');
+    assert.equal(script(h, 'a').enabled, true); assert.equal(script(h, 'other').enabled, true);
+});
+
+test('unmanaged scripts keep their state when managed scripts are switched off', async () => {
     const h = harness({ trees: fixtures(), data: themeData() }); await h.api.sync('A');
     script(h, 'other').enabled = true; await h.tick(); await h.api.sync('none');
-    assert.equal(h.trees()[1].enabled, true); assert.equal(script(h, 'other').enabled, true);
+    assert.equal(h.trees()[1].enabled, false); assert.equal(script(h, 'other').enabled, true);
     assert.equal(script(h, 'a').enabled, false);
 });
 
@@ -216,14 +240,14 @@ test('stale requests are skipped and queued requests leave the latest binding ac
     const h = harness({ trees: fixtures(), data: themeData() });
     await h.api.sync('A', () => false); assert.equal(h.updates(), 0);
     await Promise.all([h.api.sync('A'), h.api.sync('B')]);
-    assert.equal(script(h, 'a').enabled, true); assert.equal(script(h, 'b').enabled, true);
+    assert.equal(script(h, 'a').enabled, false); assert.equal(script(h, 'b').enabled, true);
     await h.api.sync('none'); assert.equal(h.trees()[1].enabled, false);
 });
 
 test('failed helper writes do not lose ownership needed for a later restoration', async () => {
     const h = harness({ trees: fixtures(), data: themeData() }); await h.api.sync('A');
     h.reject(true); await assert.doesNotReject(h.api.sync('B')); h.reject(false);
-    await h.api.sync('none'); assert.deepEqual(h.trees(), fixtures());
+    await h.api.sync('none'); const restored = h.trees(); assert.equal(restored[1].enabled, false); assert.equal(script(h, 'a').enabled, false); assert.equal(script(h, 'already-on').enabled, false);
 });
 
 test('enabled state is read back and an ignored write is reported as a failure', async () => {
@@ -234,7 +258,7 @@ test('enabled state is read back and an ignored write is reported as a failure',
 test('ownership survives a refresh in the same browser session', async () => {
     const h = harness({ trees: fixtures(), data: themeData() }); await h.api.sync('A');
     const refreshed = harness({ trees: h.trees(), data: themeData(), session: h.session });
-    await refreshed.api.sync('none'); assert.deepEqual(refreshed.trees(), fixtures());
+    await refreshed.api.sync('none'); assert.equal(script(refreshed, 'a').enabled, false); assert.equal(script(refreshed, 'already-on').enabled, false);
 });
 
 test('background runtime applies default, temporary override, common fallback and supersession', async () => {
@@ -477,7 +501,7 @@ test('combined picker changes background pools with the version and applies only
     assert.equal(main.operations.length, 0); assert.equal(h.updates(), 0);
     sheet.querySelector('[data-confirm]').onclick(); assert.equal((await pending).ok, true);
     assert.deepEqual(main.operations, [['theme', 'B'], ['background', 'B', 'night-2']]);
-    assert.equal(script(h, 'b').enabled, true); assert.equal(script(h, 'a').enabled, true);
+    assert.equal(script(h, 'b').enabled, true); assert.equal(script(h, 'a').enabled, false);
     assert.deepEqual(clone(h.data), before); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, '');
     assert.equal(h.context.getPreferredPairVariant('pair'), 'night');
     const again = apply(); assert.equal(h.sheets.length, 2); h.sheets[1].querySelector('[data-cancel]').onclick(); await again;
@@ -636,4 +660,13 @@ test('pending change from ask to fixed still asks, and cancel applies nothing', 
     h.sheets[0].querySelector('[data-cancel]').onclick();
     assert.equal((await pending).ok, false); assert.equal(main.operations.length, 0);
     settle(false); assert.equal(pairs.getPair(h.data, 'pair').preferredVariant, '');
+});
+
+test('batch favorites use an explicit selected-state action and separate the category control', () => {
+    const star = source.indexOf('id="tm-batch-star"');
+    assert.notEqual(star, -1);
+    const toolbarStart = source.lastIndexOf('<div class="tm-batch-acts">', star);
+    assert.match(source.slice(toolbarStart, star), /tm-batch-category/);
+    assert.match(source, /shouldStar = selectedItems\.some\(function \(item\) \{ return !getItemMeta\(dd, item\)\.starred; \}\)/);
+    assert.match(source, /tm-batch-category\{margin-right:/);
 });
