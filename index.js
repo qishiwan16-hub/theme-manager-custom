@@ -15915,7 +15915,8 @@
             '.tm-batch-bar::-webkit-scrollbar{display:none;}',
             '.tm-batch-info{font-size:.82em;font-weight:600;color:var(--SmartThemeQuoteColor,#7c6daf);white-space:nowrap;flex-shrink:0;}',
             '.tm-batch-divider{width:1px;height:16px;background:rgba(127,127,127,.25);flex-shrink:0;margin:0 2px;}',
-            '.tm-batch-acts{display:flex;gap:5px;flex-shrink:0;flex-wrap:nowrap;}',
+            '.tm-batch-acts{display:flex;gap:8px;flex-shrink:0;flex-wrap:nowrap;}',
+            '.tm-batch-category{margin-right:9px;}',
             '.tm-batch-btn{padding:5px 10px;border-radius:var(--tm-control-radius,6px);font-size:.78em;cursor:pointer;border:var(--tm-control-border-style,1px solid var(--tm-control-border,rgba(127,127,127,.2)));background:var(--tm-control-bg,rgba(127,127,127,.07));box-shadow:var(--tm-control-shadow,none);color:inherit;font-family:inherit;transition:.15s;white-space:nowrap;flex-shrink:0;}',
             '.tm-batch-btn:hover{border-color:var(--SmartThemeQuoteColor,#7c6daf);color:var(--SmartThemeQuoteColor,#7c6daf);background:rgba(127,127,127,.1);}',
             '.tm-batch-btn:disabled{opacity:.4;cursor:wait;pointer-events:none;}',
@@ -16382,7 +16383,7 @@
         return normalize(target);
     }
     function log(action, ok, details) {
-        try { if (global.ThemeMgrDiagnostics && typeof global.ThemeMgrDiagnostics.recordOperation === 'function') global.ThemeMgrDiagnostics.recordOperation(action, ok, details); } catch (_) {}
+        if (global.ThemeMgrDiagnostics) global.ThemeMgrDiagnostics.recordOperation(action, ok, details);
     }
     ns.themeAssets = { names: names, normalize: normalize, merge: merge };
     ns.createThemeAssets = function (opts) {
@@ -16412,28 +16413,7 @@
             var saved = JSON.parse(global.sessionStorage.getItem(sessionKey) || 'null');
             if (saved) { owned = new Map(saved.owned); overrides = new Set(saved.overrides); active = new Set(saved.active); observed = new Map(saved.observed); }
         } catch (_) {}
-        function observe(items) {
-            observed.forEach(function (last, key) {
-                var item = items.get(key);
-                if (active.has(key) && item && item.enabled !== last) {
-                    overrides.add(key); owned.delete(key); observed.set(key, item.enabled);
-                    log('绑定脚本手动状态保护', true, { key: key });
-                }
-            });
-            owned.forEach(function (state, key) {
-                var item = items.get(key);
-                var manualChild = item && state.scriptsBefore && state.scriptsBefore.some(function (before) {
-                    var scriptKey = 'script:' + item.id + ':' + before[0], script = items.get(scriptKey);
-                    return script && script.enabled === true && before[1] !== true && !owned.has(scriptKey) && !active.has(scriptKey);
-                });
-                if (!item || item.enabled !== state.last || manualChild) {
-                    owned.delete(key);
-                    if (active.has(key)) overrides.add(key);
-                    log('绑定脚本手动状态保护', true, { key: key, missing: !item });
-                }
-            });
-            remember();
-        }
+        function observe() {}
         function startWatch() {
             if (watching || (!owned.size && !active.size)) return;
             watching = global.setInterval(function () {
@@ -16450,7 +16430,8 @@
             var task = queue.catch(function () {}).then(async function () {
                 if (isCurrent && !isCurrent()) return { ok: false, reason: 'superseded' };
                 var meta = normalize(Object.assign({}, opts.load().themeMeta[themeName] || {})), binding = meta.scriptBinding;
-                if ((!binding || !binding.scripts.length) && !owned.size && !active.size) return { ok: true };
+                var hasManagedBindings = Object.keys(opts.load().themeMeta || {}).some(function (name) { var other = normalize(Object.assign({}, opts.load().themeMeta[name] || {})).scriptBinding; return !!(other && other.folderId && Array.isArray(other.scripts) && other.scripts.length); });
+                if ((!binding || !binding.scripts.length) && !owned.size && !active.size && !hasManagedBindings) return { ok: true };
                 var api = helper();
                 if (helperRef && helperRef !== api) { owned.clear(); overrides.clear(); active.clear(); observed.clear(); remember(); }
                 helperRef = api;
@@ -16459,7 +16440,7 @@
                     if (isCurrent && !isCurrent()) return trees;
                     var copy = JSON.parse(JSON.stringify(trees)), items = index(copy), originals = index(trees);
                     observe(items);
-                    nextOwned = new Map(owned); nextOverrides = new Set(overrides);
+                    nextOwned = new Map(owned); nextOverrides = new Set();
                     if (binding && binding.folderId && Array.isArray(binding.scripts) && binding.scripts.length) {
                         var folderKey = 'folder:' + binding.folderId;
                         if (!items.has(folderKey)) missing.push('文件夹 ' + (binding.folderName || binding.folderId));
@@ -16469,21 +16450,22 @@
                                 if (items.has(key)) desired.add(key);
                                 else missing.push('脚本 ' + (script.name || script.id));
                             });
-                            if (desired.size) desired.add(folderKey);
                         }
                     }
-                    nextOverrides.forEach(function (key) { if (!desired.has(key)) nextOverrides.delete(key); });
-                    nextOwned.forEach(function (state, key) {
-                        if (desired.has(key)) return; // Shared scripts keep running.
-                        var item = items.get(key);
-                        if (item && item.enabled === state.last) item.enabled = state.before;
-                        nextOwned.delete(key);
+                    var managed = new Set(nextOwned.keys());
+                    Object.keys(opts.load().themeMeta || {}).forEach(function (name) {
+                        var other = normalize(Object.assign({}, opts.load().themeMeta[name] || {})).scriptBinding;
+                        if (!other || !other.folderId || !Array.isArray(other.scripts)) return;
+                        other.scripts.forEach(function (script) { managed.add('script:' + other.folderId + ':' + script.id); });
                     });
-                    desired.forEach(function (key) {
+                    nextOwned = new Map();
+                    managed.forEach(function (key) {
                         var item = items.get(key);
-                        if (!item || nextOverrides.has(key) || item.enabled === true) return;
-                        if (!nextOwned.has(key)) nextOwned.set(key, { before: item.enabled, last: true, scriptsBefore: item.type === 'folder' ? (item.scripts || []).map(function (script) { return [script.id, script.enabled]; }) : null });
-                        item.enabled = true;
+                        if (!item) return;
+                        var shouldEnable = desired.has(key);
+                        if (item.enabled !== shouldEnable && !nextOwned.has(key)) nextOwned.set(key, { before: item.enabled, last: shouldEnable });
+                        if (item.enabled !== shouldEnable) item.enabled = shouldEnable;
+                        if (shouldEnable && !nextOwned.has(key)) nextOwned.set(key, { before: item.enabled, last: true });
                     });
                     items.forEach(function (item, key) {
                         var original = originals.get(key);
@@ -23548,8 +23530,8 @@
                 '<div class="tm-batch-acts">' +
                 '<button class="tm-batch-btn" id="tm-batch-selall"' + disabledAttr + '>全选</button>' +
                 '<button class="tm-batch-btn" id="tm-batch-none"' + disabledAttr + '>取消</button>' +
-                '<button class="tm-batch-btn" id="tm-batch-cat"' + disabledAttr + '><i class="fa-solid fa-folder"></i> 分类</button>' +
-                '<button class="tm-batch-btn" id="tm-batch-star"' + disabledAttr + '><i class="fa-solid fa-star"></i> 收藏</button>' +
+                '<button class="tm-batch-btn tm-batch-category" id="tm-batch-cat"' + disabledAttr + '><i class="fa-solid fa-folder"></i> 分类</button>' +
+                '<button class="tm-batch-btn tm-batch-star-action" id="tm-batch-star"' + disabledAttr + '><i class="fa-solid fa-star"></i> 收藏</button>' +
                 '<button class="tm-batch-btn" id="tm-batch-tag"' + disabledAttr + '><i class="fa-solid fa-tag"></i> 标签</button>' +
                 '<button class="tm-batch-btn tm-batch-day-night" id="tm-batch-day-night"' +
                 (batchDeleting || !pairReady ? ' disabled' : '') +
@@ -23671,14 +23653,10 @@
             if (bstarBtn) bstarBtn.addEventListener('click', function () {
                 if (batchSelected.size === 0) { toast('请先选择主题', true); return; }
                 var dd = load();
-                batchSelected.forEach(function (key) {
-                    var item = getLogicalItem(key, dd);
-                    if (item) {
-                        var m = getItemMetaForWrite(dd, item);
-                        m.starred = !m.starred;
-                    }
-                });
-                saveThen(dd, function () { toast('⭐ 已切换收藏'); batchSelected.clear(); renderGrid(); });
+                var selectedItems = getBatchSelectedKeys().map(function (key) { return getLogicalItem(key, dd); }).filter(Boolean);
+                var shouldStar = selectedItems.some(function (item) { return !getItemMeta(dd, item).starred; });
+                selectedItems.forEach(function (item) { getItemMetaForWrite(dd, item).starred = shouldStar; });
+                saveThen(dd, function () { toast(shouldStar ? '⭐ 已收藏所选美化' : '已取消所选美化的收藏'); batchSelected.clear(); renderGrid(); });
             });
 
             var btagBtn = batchRoot.querySelector('#tm-batch-tag');
